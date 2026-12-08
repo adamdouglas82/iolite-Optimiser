@@ -3620,15 +3620,17 @@ class ioliteOptimiser(QWidget):
         self.chk_y_zoom_spr.setChecked(self.persistent_settings.get('spr_y_zoom', False))
         self.chk_y_zoom_spr.toggled.connect(self._on_spr_y_zoom_toggled)
         
-        self.chk_rescale_spr = QCheckBox("Auto-Rescale Y")
-        self.chk_rescale_spr.setChecked(True) # Ephemeral: Always default to ON
-        self.chk_rescale_spr.toggled.connect(self._on_spr_rescale_toggled)
+        lbl_ys_spr, self.cmb_y_scale_spr = self._create_y_scale_combo(
+            'spr', default_mode="Manual" if self.persistent_settings.get('spr_y_zoom', False) else "Fit Traces"
+        )
         
         h_ctrl_spr1.addWidget(QLabel("Theme:"))
         h_ctrl_spr1.addWidget(self.combo_theme_spr)
         h_ctrl_spr1.addSpacing(10)
         h_ctrl_spr1.addWidget(self.chk_y_zoom_spr)
-        h_ctrl_spr1.addWidget(self.chk_rescale_spr)
+        h_ctrl_spr1.addSpacing(8)
+        h_ctrl_spr1.addWidget(lbl_ys_spr)
+        h_ctrl_spr1.addWidget(self.cmb_y_scale_spr)
         h_ctrl_spr1.addStretch()
         
         h_ctrl_spr2.addWidget(self.chk_spr_auto_bg)
@@ -4281,8 +4283,7 @@ class ioliteOptimiser(QWidget):
                     'icon_style': 'diamond', 'graphs': graphs_01, 'hidable': True
                 })
             self._wire_legend_bar(
-                self.spr_legend_bar, spr_legend_entries, self.spr_plot, 'spr',
-                getattr(self, 'chk_rescale_spr', None)
+                self.spr_legend_bar, spr_legend_entries, self.spr_plot, 'spr', None
             )
 
             # --- APPLY RANGES & ITEMS ---
@@ -5551,9 +5552,9 @@ class ioliteOptimiser(QWidget):
         self.chk_y_zoom.setChecked(self.persistent_settings.get('opt_y_zoom', False))
         self.chk_y_zoom.toggled.connect(self._on_opt_y_zoom_toggled)
         
-        self.chk_rescale = QCheckBox("Auto-Rescale Y")
-        self.chk_rescale.setChecked(True) # Ephemeral: Always default to ON
-        self.chk_rescale.toggled.connect(self._on_opt_rescale_toggled)
+        lbl_ys_opt, self.cmb_y_scale = self._create_y_scale_combo(
+            'opt', default_mode="Manual" if self.persistent_settings.get('opt_y_zoom', False) else "Fit Traces"
+        )
         
         # Theme Override
         self.combo_theme = QComboBox()
@@ -5572,7 +5573,8 @@ class ioliteOptimiser(QWidget):
         h_ctrl1.addWidget(QLabel("Theme:")); h_ctrl1.addWidget(self.combo_theme)
         h_ctrl1.addSpacing(10)
         h_ctrl1.addWidget(self.chk_norm); h_ctrl1.addWidget(self.chk_y_zoom)
-        h_ctrl1.addWidget(self.chk_rescale)
+        h_ctrl1.addSpacing(8)
+        h_ctrl1.addWidget(lbl_ys_opt); h_ctrl1.addWidget(self.cmb_y_scale)
         h_ctrl1.addStretch()
         
         h_ctrl2.addWidget(self.chk_auto)
@@ -5679,7 +5681,6 @@ class ioliteOptimiser(QWidget):
         self.chk_norm.toggled.connect(lambda: self.update_plot(preserve_x_only=True))
         self.chk_norm.toggled.connect(self._on_ui_change)
         # self.chk_y_zoom.toggled.connect(self._on_ui_change) # Removed to prevent rescale on toggle
-        self.chk_rescale.toggled.connect(self._on_ui_change)
         self.combo_theme.currentTextChanged.connect(self.apply_theme)
         self.chk_auto.toggled.connect(self.on_auto_toggled)
         self.chk_auto.toggled.connect(self._on_ui_change)
@@ -6200,7 +6201,7 @@ class ioliteOptimiser(QWidget):
         self.run_optimisation(refresh=False, preserve_zoom=True)
         
         # Manually trigger rescale if enabled
-        if hasattr(self, 'chk_rescale') and self._get(self.chk_rescale, 'isChecked'):
+        if self._get_y_scale_mode('opt') != "Manual":
             self.rescale_to_visible(plot_key='opt')
 
     def _update_mode_visibility(self):
@@ -6902,9 +6903,9 @@ class ioliteOptimiser(QWidget):
             return
 
         try:
-            # Reset Auto-Rescale to ON for new data (Ephemeral)
-            if hasattr(self, 'chk_rescale'): self.chk_rescale.setChecked(True)
-            if hasattr(self, 'chk_rescale_spr'): self.chk_rescale_spr.setChecked(True)
+            # Reset Y Scale to Fit Traces for new data (Ephemeral)
+            self._set_y_scale_mode('opt', "Fit Traces")
+            self._set_y_scale_mode('spr', "Fit Traces")
             
             # --- SPR TAB DATA ---
             if tab == "spr" or tab is None:
@@ -7337,7 +7338,7 @@ class ioliteOptimiser(QWidget):
             series_attr = {'opt': '_opt_plot_series', 'spr': '_spr_plot_series', 'pulse': '_pulse_plot_series'}.get(plot_key)
             if series_attr:
                 self._update_plot_adaptive_sampling(plot, getattr(self, series_attr, []))
-            if chk_rescale and self._get(chk_rescale, 'isChecked'):
+            if self._get_y_scale_mode(plot_key) != "Manual":
                 self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key=plot_key)
             else:
                 plot.replot()
@@ -7430,17 +7431,17 @@ class ioliteOptimiser(QWidget):
             if plot_key == 'spr':
                 self._update_spr_ext_dash()
                 self._update_plot_adaptive_sampling(getattr(self, 'spr_plot', None), getattr(self, '_spr_plot_series', []))
-                if self._get(getattr(self, 'chk_rescale_spr', None), 'isChecked'):
+                if self._get_y_scale_mode('spr') == "Fit View":
                     self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='spr', replot=False)
                 self._replot_queued(getattr(self, 'spr_plot', None))
             elif plot_key == 'opt':
                 self._update_plot_adaptive_sampling(getattr(self, 'opt_plot', None), getattr(self, '_opt_plot_series', []))
-                if self._get(getattr(self, 'chk_rescale', None), 'isChecked'):
+                if self._get_y_scale_mode('opt') == "Fit View":
                     self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='opt', replot=False)
                 self._replot_queued(getattr(self, 'opt_plot', None))
             elif plot_key == 'pulse':
                 self._update_plot_adaptive_sampling(getattr(self, 'pulse_plot', None), getattr(self, '_pulse_plot_series', []))
-                if self._get(getattr(self, 'chk_rescale_pulse', None), 'isChecked'):
+                if self._get_y_scale_mode('pulse') == "Fit View":
                     self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='pulse', replot=False)
                 self._replot_queued(getattr(self, 'pulse_plot', None))
         finally:
@@ -7528,15 +7529,12 @@ class ioliteOptimiser(QWidget):
         if plot_key == 'spr':
             plot = getattr(self, 'spr_plot', None)
             series = getattr(self, '_spr_plot_series', [])
-            chk_rescale = getattr(self, 'chk_rescale_spr', None)
         elif plot_key == 'pulse':
             plot = getattr(self, 'pulse_plot', None)
             series = getattr(self, '_pulse_plot_series', [])
-            chk_rescale = getattr(self, 'chk_rescale_pulse', None)
         else:
             plot = getattr(self, 'opt_plot', None)
             series = getattr(self, '_opt_plot_series', [])
-            chk_rescale = getattr(self, 'chk_rescale', None)
 
         if plot is None:
             return
@@ -7567,8 +7565,9 @@ class ioliteOptimiser(QWidget):
                 self._update_spr_ext_dash()
                 self._rebuild_spr_items()
 
-        if rescale_y or (chk_rescale and self._get(chk_rescale, 'isChecked')):
-            xr = self._get_qcp_range(plot.bottom())
+        y_mode = self._get_y_scale_mode(plot_key)
+        if rescale_y or y_mode != "Manual":
+            xr = self._get_qcp_range(plot.bottom()) if y_mode == "Fit View" else None
             ymin, ymax = float('inf'), float('-inf')
             found_visible = False
 
@@ -7601,55 +7600,94 @@ class ioliteOptimiser(QWidget):
         if replot:
             plot.replot()
 
-    def _on_opt_rescale_toggled(self, checked):
-        if checked:
-            self._block_signals(self.chk_y_zoom, True)
-            self.chk_y_zoom.setChecked(False)
-            self._block_signals(self.chk_y_zoom, False)
-            self._apply_qcp_pan_zoom_axes(getattr(self, 'opt_plot', None), False)
-            self._opt_axis_limits = None
-            self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='opt')
-        self.save_persistent_settings()
+    def _create_y_scale_combo(self, plot_key, default_mode="Fit Traces"):
+        lbl = QLabel("Y Scale:")
+        cmb = QComboBox()
+        cmb.addItems(["Manual", "Fit Traces", "Fit View"])
+        cmb.setCurrentText(default_mode)
+        tip = (
+            "Y-axis scaling mode:\n"
+            "• Manual: Keep your current Y-axis zoom (adjust with Pan / Zoom Y or by scrolling over the Y-axis).\n"
+            "• Fit Traces: Automatically fit Y to the full range of traces enabled in the legend.\n"
+            "• Fit View: Continuously fit Y to the visible data inside the current X-axis zoom window as you pan or zoom."
+        )
+        lbl.setToolTip(tip)
+        cmb.setToolTip(tip)
+        item_tips = [
+            "Keep current Y-axis zoom (adjust with Pan / Zoom Y or by scrolling over the Y-axis).",
+            "Fit Y-axis to the full range of traces enabled in the legend.",
+            "Continuously fit Y-axis to data inside the current X-axis zoom window as you pan or zoom.",
+        ]
+        for idx, itip in enumerate(item_tips):
+            try:
+                cmb.setItemData(idx, itip, Qt.ToolTipRole)
+            except Exception:
+                pass
+        cmb.currentTextChanged.connect(lambda mode, pk=plot_key: self._on_y_scale_changed(pk, mode))
+        return lbl, cmb
 
-    def _on_spr_rescale_toggled(self, checked):
-        if checked:
-            self._block_signals(self.chk_y_zoom_spr, True)
-            self.chk_y_zoom_spr.setChecked(False)
-            self._block_signals(self.chk_y_zoom_spr, False)
-            self._apply_qcp_pan_zoom_axes(getattr(self, 'spr_plot', None), False)
-            self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='spr')
+    def _get_y_scale_widget(self, plot_key):
+        if plot_key == 'spr':
+            return getattr(self, 'cmb_y_scale_spr', None)
+        if plot_key == 'pulse':
+            return getattr(self, 'cmb_y_scale_pulse', None)
+        return getattr(self, 'cmb_y_scale', None)
+
+    def _get_y_scale_mode(self, plot_key):
+        cmb = self._get_y_scale_widget(plot_key)
+        if cmb is None:
+            return "Fit Traces"
+        return self._get(cmb, 'currentText') or "Fit Traces"
+
+    def _set_y_scale_mode(self, plot_key, mode, block_signals=False):
+        cmb = self._get_y_scale_widget(plot_key)
+        if cmb is None:
+            return
+        if block_signals:
+            self._block_signals(cmb, True)
+        try:
+            cmb.setCurrentText(mode)
+        finally:
+            if block_signals:
+                self._block_signals(cmb, False)
+
+    def _on_y_scale_changed(self, plot_key, mode):
+        if plot_key == 'spr':
+            plot = getattr(self, 'spr_plot', None)
+            chk_y_zoom = getattr(self, 'chk_y_zoom_spr', None)
+        elif plot_key == 'pulse':
+            plot = getattr(self, 'pulse_plot', None)
+            chk_y_zoom = getattr(self, 'chk_y_zoom_pulse', None)
+        else:
+            plot = getattr(self, 'opt_plot', None)
+            chk_y_zoom = getattr(self, 'chk_y_zoom', None)
+
+        if mode != "Manual":
+            if chk_y_zoom is not None:
+                self._block_signals(chk_y_zoom, True)
+                chk_y_zoom.setChecked(False)
+                self._block_signals(chk_y_zoom, False)
+            self._apply_qcp_pan_zoom_axes(plot, False)
+            if plot_key == 'opt':
+                self._opt_axis_limits = None
+            self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key=plot_key)
         self.save_persistent_settings()
 
     def _on_opt_y_zoom_toggled(self, checked):
         if checked:
-            self._block_signals(self.chk_rescale, True)
-            self.chk_rescale.setChecked(False)
-            self._block_signals(self.chk_rescale, False)
+            self._set_y_scale_mode('opt', "Manual", block_signals=True)
         self._apply_qcp_pan_zoom_axes(getattr(self, 'opt_plot', None), bool(checked))
         self.save_persistent_settings()
 
     def _on_spr_y_zoom_toggled(self, checked):
         if checked:
-            self._block_signals(self.chk_rescale_spr, True)
-            self.chk_rescale_spr.setChecked(False)
-            self._block_signals(self.chk_rescale_spr, False)
+            self._set_y_scale_mode('spr', "Manual", block_signals=True)
         self._apply_qcp_pan_zoom_axes(getattr(self, 'spr_plot', None), bool(checked))
-        self.save_persistent_settings()
-
-    def _on_pulse_rescale_toggled(self, checked):
-        if checked:
-            self._block_signals(self.chk_y_zoom_pulse, True)
-            self.chk_y_zoom_pulse.setChecked(False)
-            self._block_signals(self.chk_y_zoom_pulse, False)
-            self._apply_qcp_pan_zoom_axes(getattr(self, 'pulse_plot', None), False)
-            self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='pulse')
         self.save_persistent_settings()
 
     def _on_pulse_y_zoom_toggled(self, checked):
         if checked:
-            self._block_signals(self.chk_rescale_pulse, True)
-            self.chk_rescale_pulse.setChecked(False)
-            self._block_signals(self.chk_rescale_pulse, False)
+            self._set_y_scale_mode('pulse', "Manual", block_signals=True)
         self._apply_qcp_pan_zoom_axes(getattr(self, 'pulse_plot', None), bool(checked))
         self.save_persistent_settings()
 
@@ -8048,8 +8086,7 @@ class ioliteOptimiser(QWidget):
                             self._opt_plot_series.append((g_sig, None, None, True))
 
                     self._wire_legend_bar(
-                        self.opt_legend_bar, legend_entries, self.opt_plot, 'opt',
-                        getattr(self, 'chk_rescale', None)
+                        self.opt_legend_bar, legend_entries, self.opt_plot, 'opt', None
                     )
 
                     if (preserve_zoom or preserve_x_only) and self._opt_axis_limits:
@@ -9463,9 +9500,7 @@ class ioliteOptimiser(QWidget):
         self.chk_y_zoom_pulse = QCheckBox("Pan / Zoom Y")
         self.chk_y_zoom_pulse.toggled.connect(self._on_pulse_y_zoom_toggled)
         
-        self.chk_rescale_pulse = QCheckBox("Auto-Rescale Y")
-        self.chk_rescale_pulse.setChecked(True)
-        self.chk_rescale_pulse.toggled.connect(self._on_pulse_rescale_toggled)
+        lbl_ys_pulse, self.cmb_y_scale_pulse = self._create_y_scale_combo('pulse', default_mode="Fit Traces")
         
         self.chk_show_bg = QCheckBox("Show Background")
         self.chk_show_bg.setChecked(True)
@@ -9475,7 +9510,9 @@ class ioliteOptimiser(QWidget):
         h_ctrl.addWidget(self.combo_theme_pulse)
         h_ctrl.addWidget(self.chk_norm_pulse)
         h_ctrl.addWidget(self.chk_y_zoom_pulse)
-        h_ctrl.addWidget(self.chk_rescale_pulse)
+        h_ctrl.addSpacing(8)
+        h_ctrl.addWidget(lbl_ys_pulse)
+        h_ctrl.addWidget(self.cmb_y_scale_pulse)
         h_ctrl.addWidget(self.chk_show_bg)
         h_ctrl.addStretch()
         
@@ -9929,8 +9966,7 @@ class ioliteOptimiser(QWidget):
                     })
 
                 self._wire_legend_bar(
-                    self.pulse_legend_bar, legend_entries, self.pulse_plot, 'pulse',
-                    getattr(self, 'chk_rescale_pulse', None),
+                    self.pulse_legend_bar, legend_entries, self.pulse_plot, 'pulse', None,
                     hidden_set=self.pulse_hidden_channels
                 )
 
@@ -9976,7 +10012,7 @@ class ioliteOptimiser(QWidget):
                 else:
                     self.rescale_to_visible(
                         rescale_x=True,
-                        rescale_y=bool(self._get(self.chk_rescale_pulse, 'isChecked')),
+                        rescale_y=(self._get_y_scale_mode('pulse') != "Manual"),
                         plot_key='pulse', replot=False
                     )
 
