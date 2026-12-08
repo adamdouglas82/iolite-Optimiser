@@ -2916,6 +2916,7 @@ class ioliteOptimiser(QWidget):
             for cont_attr in ('opt_plot_container', 'spr_plot_container', 'pulse_plot_container'):
                 self._set_container_bg(getattr(self, cont_attr, None), theme['bg_hex'])
             self._set_comp_title_style(getattr(self, 'lbl_spr_comp_title', None), theme)
+            self._set_comp_title_style(getattr(self, 'lbl_pulse_phase_title', None), theme)
 
             if hasattr(self, 'spr_plot') and self.spr_df is not None:
                 self.run_spr_analysis(rescale=False)
@@ -2939,6 +2940,9 @@ class ioliteOptimiser(QWidget):
                     allow_y_pan_zoom=bool(self._get(getattr(self, 'chk_y_zoom_pulse', None), 'isChecked'))
                 )
                 self.pulse_plot.replot()
+                if hasattr(self, 'pulse_phase_plot'):
+                    self._style_qcp_plot(self.pulse_phase_plot, "Phase (ms)", "", theme, show_y_grid=True)
+                    self.pulse_phase_plot.replot()
 
             # Save setting
             self.persistent_settings['theme'] = text
@@ -7419,6 +7423,7 @@ class ioliteOptimiser(QWidget):
         self._apply_pulse_overlay_style()
         self._update_pulse_markers()
         self._update_pulse_overlays()
+        self._update_pulse_phase_overlays()
         self._replot_queued(getattr(self, 'pulse_plot', None))
 
     def _update_pulse_overlays(self):
@@ -7545,6 +7550,97 @@ class ioliteOptimiser(QWidget):
             except Exception:
                 pass
 
+    def _build_phase_window_xy(self, ps_ms, dwell_ms, y_avg, mode, t_1_ms, y_1, period_ms):
+        if period_ms <= 0 or len(t_1_ms) < 2:
+            return np.array([], dtype=float), np.array([], dtype=float)
+        ps = ps_ms % period_ms
+        pe = ps + dwell_ms
+        if dwell_ms >= period_ms:
+            segs = [(0.0, period_ms)]
+        elif pe <= period_ms:
+            segs = [(ps, pe)]
+        else:
+            segs = [(0.0, pe - period_ms), (ps, period_ms)]
+
+        xs_parts = []
+        ys_parts = []
+        for idx, (a, b) in enumerate(segs):
+            if mode == "Dwell Boxes":
+                sx = np.array([a, b], dtype=float)
+                sy = np.array([y_avg, y_avg], dtype=float)
+            else:
+                j0 = int(np.searchsorted(t_1_ms, a, side='right'))
+                j1 = int(np.searchsorted(t_1_ms, b, side='left'))
+                sx = np.concatenate(([a], t_1_ms[j0:j1], [b]))
+                sy = np.interp(sx, t_1_ms, y_1)
+            xs_parts.append(sx)
+            ys_parts.append(sy)
+            if idx + 1 < len(segs) and segs[idx + 1][0] > b:
+                gap_x = 0.5 * (b + segs[idx + 1][0])
+                xs_parts.append(np.array([gap_x], dtype=float))
+                ys_parts.append(np.array([np.nan], dtype=float))
+        return np.concatenate(xs_parts), np.concatenate(ys_parts)
+
+    def _update_pulse_phase_overlays(self):
+        phase_plot = getattr(self, 'pulse_phase_plot', None)
+        if phase_plot is None:
+            return
+        hidden = getattr(self, 'pulse_hidden_channels', set())
+        g_phase_theo = getattr(self, '_pulse_phase_theo_graph', None)
+        if g_phase_theo is not None:
+            self._set_graph_visible(g_phase_theo, "Theoretical (Pulse Stream)" not in hidden)
+
+        entries = getattr(self, '_pulse_phase_entries', None)
+        curve = getattr(self, '_pulse_phase_curve', None)
+        if not entries or not curve:
+            self._replot_queued(phase_plot)
+            return
+
+        t_1_ms, y_1, period_ms, bg_s = curve
+        mode = self._get(getattr(self, 'cmb_pulse_overlay', None), 'currentText') or "Off"
+        pulse_plot = getattr(self, 'pulse_plot', None)
+        xr = self._get_qcp_range(pulse_plot.bottom()) if pulse_plot is not None else None
+        x_mid = 0.5 * (xr[0] + xr[1]) if xr is not None else 0.0
+
+        for ent in entries:
+            ch_vis = ent['iso'] not in hidden
+            self._set_graph_visible(ent['g_pts'], ch_vis)
+            g_ov = ent['g_ov']
+            t_mids = ent['t_mids']
+            if mode == "Off" or not ch_vis or len(t_mids) == 0:
+                self._set_graph_visible(g_ov, False)
+                continue
+            k = int(np.argmin(np.abs(t_mids - x_mid)))
+            ps_ms = (float(ent['t_starts'][k]) - bg_s) * 1000.0
+            dwell_ms = float(ent['dwells'][k]) * 1000.0
+            y_avg = float(ent['y_vals'][k])
+            xs, ys = self._build_phase_window_xy(ps_ms, dwell_ms, y_avg, mode, t_1_ms, y_1, period_ms)
+
+            ov_col = QColor(ent['col_hex'])
+            ov_fill = QColor(ov_col.red(), ov_col.green(), ov_col.blue(), 95)
+            if mode == "Area Fill":
+                self._style_qcp_graph(g_ov, ov_col, lw=1.5)
+                try:
+                    g_ov.brush = QBrush(ov_fill)
+                except Exception:
+                    pass
+            elif mode == "Dwell Boxes":
+                self._style_qcp_graph(g_ov, ov_col, lw=2.0)
+                try:
+                    g_ov.brush = QBrush(ov_fill)
+                except Exception:
+                    pass
+            else:
+                self._style_qcp_graph(g_ov, ov_col, lw=3.0)
+                try:
+                    g_ov.brush = QBrush()
+                except Exception:
+                    pass
+            g_ov.setData(xs, ys)
+            self._set_graph_visible(g_ov, True)
+
+        self._replot_queued(phase_plot)
+
     def _wire_legend_bar(self, legend_bar, entries, plot, plot_key, chk_rescale=None, hidden_set=None):
         """
         Populate or update in-place a WrappingLegendBar with interactive LegendItemWidgets.
@@ -7569,6 +7665,7 @@ class ioliteOptimiser(QWidget):
             if plot_key == 'pulse':
                 self._update_pulse_ripple_theo_vis()
                 self._update_pulse_overlays()
+                self._update_pulse_phase_overlays()
             if self._get_y_scale_mode(plot_key) != "Manual":
                 self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key=plot_key)
             else:
@@ -7695,6 +7792,7 @@ class ioliteOptimiser(QWidget):
                 self._update_pulse_ripple_theo_vis()
                 self._update_pulse_markers()
                 self._update_pulse_overlays()
+                self._update_pulse_phase_overlays()
                 if self._get_y_scale_mode('pulse') == "Fit View":
                     self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='pulse', replot=False)
                 self._replot_queued(pulse_plot)
@@ -8128,9 +8226,10 @@ class ioliteOptimiser(QWidget):
     def eventFilter(self, obj, ev):
         dbl_type = getattr(QEvent, 'MouseButtonDblClick', None) if QEvent is not None else None
         if dbl_type is not None and _qt_get(ev, 'type') == dbl_type:
-            locked = getattr(self, 'spr_comp_plot', None)
-            if locked is not None and obj == locked:
-                return True
+            for locked_attr in ('spr_comp_plot', 'pulse_phase_plot'):
+                locked = getattr(self, locked_attr, None)
+                if locked is not None and obj == locked:
+                    return True
             for pk, attr in (('opt', 'opt_plot'), ('spr', 'spr_plot'), ('pulse', 'pulse_plot')):
                 target = getattr(self, attr, None)
                 if target is not None and obj == target:
@@ -9905,24 +10004,48 @@ class ioliteOptimiser(QWidget):
         right_layout.addLayout(h_ctrl)
         
         self.pulse_plot_container = QWidget()
-        pulse_vbox = QVBoxLayout(self.pulse_plot_container)
-        pulse_vbox.setContentsMargins(0, 0, 0, 0)
-        pulse_vbox.setSpacing(0)
-        self.pulse_legend_bar = WrappingLegendBar(self.pulse_plot_container)
+        pulse_split_hbox = QHBoxLayout(self.pulse_plot_container)
+        pulse_split_hbox.setContentsMargins(0, 0, 0, 0)
+        pulse_split_hbox.setSpacing(4)
+
+        pulse_left_box = QWidget(self.pulse_plot_container)
+        pulse_left_vbox = QVBoxLayout(pulse_left_box)
+        pulse_left_vbox.setContentsMargins(0, 0, 0, 0)
+        pulse_left_vbox.setSpacing(0)
+        self.pulse_legend_bar = WrappingLegendBar(pulse_left_box)
         self.pulse_plot = IolitePlot()
         self.pulse_plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        pulse_vbox.addWidget(self.pulse_legend_bar)
-        pulse_vbox.addWidget(self.pulse_plot, 1)
+        pulse_left_vbox.addWidget(self.pulse_legend_bar)
+        pulse_left_vbox.addWidget(self.pulse_plot, 1)
+
+        pulse_right_box = QWidget(self.pulse_plot_container)
+        pulse_right_vbox = QVBoxLayout(pulse_right_box)
+        pulse_right_vbox.setContentsMargins(0, 0, 0, 0)
+        pulse_right_vbox.setSpacing(0)
+        self.lbl_pulse_phase_title = QLabel("Phase-Folded Pulse", pulse_right_box)
+        self.lbl_pulse_phase_title.setAlignment(Qt.AlignCenter)
+        self.pulse_phase_plot = IolitePlot()
+        self.pulse_phase_plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        pulse_right_vbox.addWidget(self.lbl_pulse_phase_title)
+        pulse_right_vbox.addWidget(self.pulse_phase_plot, 1)
+
+        pulse_split_hbox.addWidget(pulse_left_box, 8)
+        pulse_split_hbox.addWidget(pulse_right_box, 2)
 
         pulse_theme = self._get_plot_theme()
         self.pulse_plot_container.setStyleSheet(f"background-color: {pulse_theme['bg_hex']};")
+        self._set_comp_title_style(self.lbl_pulse_phase_title, pulse_theme)
         self._style_qcp_plot(
             self.pulse_plot, "Time (s)", "Intensity", pulse_theme,
             show_y_grid=True,
             allow_y_pan_zoom=bool(self._get(self.chk_y_zoom_pulse, 'isChecked'))
         )
+        self._style_qcp_plot(self.pulse_phase_plot, "Phase (ms)", "", pulse_theme, show_y_grid=True)
+        self.pulse_phase_plot.setInteraction("iRangeDrag", False)
+        self.pulse_phase_plot.setInteraction("iRangeZoom", False)
         try:
             self.pulse_plot.installEventFilter(self)
+            self.pulse_phase_plot.installEventFilter(self)
         except Exception:
             pass
         self.pulse_plot.mouseDoubleClick.connect(self._on_pulse_mouse_dblclick)
@@ -10276,6 +10399,13 @@ class ioliteOptimiser(QWidget):
                 self._pulse_ripple_env_fill = None
                 self._pulse_ripple_xbounds = None
                 self._pulse_ripple_zoomed_in = None
+                self._pulse_phase_curve = None
+                self._pulse_phase_theo_graph = None
+                self._pulse_phase_entries = []
+                if hasattr(self, 'pulse_phase_plot') and self.pulse_phase_plot is not None:
+                    self.pulse_phase_plot.clearPlottables()
+                    self.pulse_phase_plot.clearItems()
+                    self._style_qcp_plot(self.pulse_phase_plot, "Phase (ms)", "", theme, show_y_grid=True)
 
                 norm = bool(self._get(self.chk_norm_pulse, 'isChecked'))
                 view_mode = self._get(getattr(self, 'cmb_pulse_view', None), 'currentText') or "Full Run"
@@ -10510,12 +10640,104 @@ class ioliteOptimiser(QWidget):
                         plot_key='pulse', replot=False
                     )
 
+                # Populate Phase-Folded Pulse Panel (Right 20%)
+                phase_plot = getattr(self, 'pulse_phase_plot', None)
+                rr_val = float(self._get(self.spin_pulse_rr, 'value') or 0.0)
+                if phase_plot is not None and rr_val > 0 and len(t_theo) >= 2:
+                    p_s = 1.0 / rr_val
+                    p_ms = p_s * 1000.0
+                    t_target = max(t_min_crop, min(t_max_crop - p_s, 0.5 * (t_min_crop + t_max_crop)))
+                    k_cyc = max(0, int(np.floor((t_target - bg_s) / p_s)))
+                    t_c0 = bg_s + k_cyc * p_s
+                    t_c1 = t_c0 + p_s
+                    j_s = int(np.searchsorted(t_theo, t_c0, side='right'))
+                    j_e = int(np.searchsorted(t_theo, t_c1, side='left'))
+                    t_1_ms = np.concatenate(([0.0], (t_theo[j_s:j_e] - t_c0) * 1000.0, [p_ms]))
+                    y_1 = np.interp(t_c0 + (t_1_ms / 1000.0), t_theo, y_theo)
+                    if len(t_1_ms) > 400:
+                        peak_i = int(np.argmax(y_1))
+                        idx_ds = np.unique(np.concatenate(([0], np.linspace(0, len(t_1_ms) - 1, 400, dtype=int), [peak_i, len(t_1_ms) - 1])))
+                        t_1_ms = t_1_ms[idx_ds]
+                        y_1 = y_1[idx_ds]
+
+                    self._pulse_phase_curve = (t_1_ms, y_1, p_ms, bg_s)
+                    p_theo_col = QColor(180, 180, 180, 190) if theme['is_dark'] else QColor(100, 100, 100, 180)
+                    g_pt = phase_plot.addGraph()
+                    g_pt.setData(t_1_ms, y_1)
+                    self._style_qcp_graph(g_pt, p_theo_col, lw=1.8)
+                    self._set_graph_visible(g_pt, theo_vis)
+                    self._pulse_phase_theo_graph = g_pt
+
+                    p_lo = float(np.min(y_1)) if len(y_1) > 0 else 0.0
+                    p_hi = float(np.max(y_1)) if len(y_1) > 0 else 1.0
+
+                    for idx_c, (iso_c, (_, meas_df_c)) in enumerate(self.pulse_results.items()):
+                        tm_c = np.asarray(meas_df_c['Time'].values, dtype=float)
+                        if len(tm_c) == 0 or 'Dwell' not in meas_df_c.columns:
+                            continue
+                        dw_c = np.asarray(meas_df_c['Dwell'].values, dtype=float)
+                        ts_c = tm_c - dw_c
+                        tmid_c = 0.5 * (ts_c + tm_c)
+                        raw_c = np.asarray(meas_df_c['RawAvg'].values, dtype=float) if 'RawAvg' in meas_df_c.columns else None
+                        yp_c = (raw_c * theo_scale_factor) if raw_c is not None else np.asarray(meas_df_c['Intensity'].values, dtype=float)
+
+                        mask_p = (tmid_c >= t_min_crop) & (tmid_c <= t_max_crop)
+                        if not np.any(mask_p):
+                            mask_p = np.ones(len(tmid_c), dtype=bool)
+                        ts_p = ts_c[mask_p]
+                        dw_p = dw_c[mask_p]
+                        tmid_p = tmid_c[mask_p]
+                        y_p = yp_c[mask_p]
+                        if len(y_p) > 0:
+                            p_lo = min(p_lo, float(np.min(y_p)))
+                            p_hi = max(p_hi, float(np.max(y_p)))
+
+                        phi_ms = ((tmid_p - bg_s) % p_s) * 1000.0
+                        if len(phi_ms) > 300:
+                            idx_sub = np.linspace(0, len(phi_ms) - 1, 300, dtype=int)
+                            phi_disp = phi_ms[idx_sub]
+                            y_disp = y_p[idx_sub]
+                        else:
+                            phi_disp = phi_ms
+                            y_disp = y_p
+
+                        col_c = opt_colour_map.get(iso_c, opt_palette[idx_c % len(opt_palette)])
+                        g_ov_p = phase_plot.addGraph()
+                        try:
+                            g_ov_p.adaptiveSampling = False
+                        except Exception:
+                            pass
+                        self._set_graph_visible(g_ov_p, False)
+
+                        g_pts_p = phase_plot.addGraph()
+                        g_pts_p.setData(phi_disp, y_disp)
+                        self._style_qcp_graph(g_pts_p, col_c, lw=1.0, line_style="lsNone", scatter_shape="ssDisc", scatter_size=5)
+                        self._set_graph_visible(g_pts_p, iso_c not in self.pulse_hidden_channels)
+
+                        self._pulse_phase_entries.append({
+                            'iso': iso_c,
+                            'col_hex': col_c,
+                            't_starts': ts_p,
+                            'dwells': dw_p,
+                            't_mids': tmid_p,
+                            'y_vals': y_p,
+                            'g_ov': g_ov_p,
+                            'g_pts': g_pts_p,
+                        })
+
+                    p_span = max(p_hi - p_lo, 0.01)
+                    self._set_qcp_range(phase_plot.bottom(), 0.0, p_ms)
+                    self._set_qcp_range(phase_plot.left(), p_lo - 0.12 * p_span, p_hi + 0.12 * p_span)
+
                 self._update_plot_adaptive_sampling(self.pulse_plot, self._pulse_plot_series)
                 self._update_pulse_ripple_theo_vis()
                 self._update_pulse_markers()
                 self._apply_pulse_overlay_style(overlay_mode)
                 self._update_pulse_overlays()
+                self._update_pulse_phase_overlays()
                 self.pulse_plot.replot()
+                if phase_plot is not None:
+                    phase_plot.replot()
             finally:
                 if pulse_cont is not None:
                     pulse_cont.setUpdatesEnabled(True)
