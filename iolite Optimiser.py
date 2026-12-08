@@ -699,58 +699,54 @@ class Logic:
             # 4. Integrate (Measured Signal) for EACH Channel
             channel_results = {}
             
-            # Pre-compute cumulative sum for fast integration
-            y_cumsum = np.cumsum(y_theoretical) * dt_s # Integral
-            
+            # Pre-compute trapezoidal cumulative integral aligned to t_axis for exact sub-step interpolation
+            y_cumsum = np.empty_like(y_theoretical)
+            y_cumsum[0] = 0.0
+            if len(y_theoretical) > 1:
+                y_cumsum[1:] = np.cumsum(0.5 * (y_theoretical[:-1] + y_theoretical[1:]) * dt_s)
+
             # Ensure cycle time is valid
-            if cycle_time_s <= 0: cycle_time_s = 0.1
-            
+            if cycle_time_s <= 0:
+                cycle_time_s = 0.1
+
+            t_min_ax = float(t_axis[0])
+            t_max_ax = float(t_axis[-1])
+
             for spec in channel_specs:
                 name = spec['name']
                 dwell = spec['dwell']
                 offset = spec['offset']
-                
-                # Generate sample windows
-                # Start from t=0 (or -offset?)
-                # We want samples to cover total_duration
-                
-                # N cycles
+
                 n_cycles = int(total_duration / cycle_time_s) + 1
-                
-                # Measurements
-                m_times = []
-                m_y = []
-                
-                for n in range(n_cycles):
-                    cycle_start = n * cycle_time_s
-                    t_start = cycle_start + offset
-                    t_end = t_start + dwell
-                    
-                    if t_start >= total_duration: break
-                    
-                    # Integration limits indices
-                    idx_s = int(t_start / dt_s)
-                    idx_e = int(t_end / dt_s)
-                    
-                    # Bounds check
-                    if idx_s < 0: idx_s = 0
-                    if idx_e > len(y_cumsum) - 1: idx_e = len(y_cumsum) - 1
-                    
-                    if idx_e > idx_s:
-                        integral = y_cumsum[idx_e] - y_cumsum[idx_s]
-                        # Normalized intensity = Integral / Dwell
-                        # Apply Scaling (SNR)
-                        scale = spec.get('scale', 1.0)
-                        val = (integral / (dwell if dwell > 0 else 1.0)) * scale
-                        
-                        # Store point at END of Dwell Time (as requested)
-                        # User Request: "place channels x data point at the end of it's measured dwell time"
-                        m_times.append(t_end) 
-                        m_y.append(val)
-                
-                # Store Dwell in DF for plotting
+                n_idx = np.arange(n_cycles, dtype=float)
+                t_starts = n_idx * cycle_time_s + offset
+                t_ends = t_starts + dwell
+
+                mask_started = t_starts < total_duration
+                t_starts = t_starts[mask_started]
+                t_ends = t_ends[mask_started]
+
+                t_s_c = np.clip(t_starts, t_min_ax, t_max_ax)
+                t_e_c = np.clip(t_ends, t_min_ax, t_max_ax)
+                valid = t_e_c > t_s_c
+
+                if np.any(valid):
+                    integrals = np.interp(t_e_c[valid], t_axis, y_cumsum) - np.interp(t_s_c[valid], t_axis, y_cumsum)
+                    scale = spec.get('scale', 1.0)
+                    raw_avgs = integrals / (dwell if dwell > 0 else 1.0)
+                    vals = raw_avgs * scale
+                    m_times = t_ends[valid]
+                    m_y = vals
+                else:
+                    m_times = np.array([], dtype=float)
+                    m_y = np.array([], dtype=float)
+                    raw_avgs = np.array([], dtype=float)
+
+                # Store Dwell and unscaled RawAvg in DF for plotting
                 dwells = [dwell] * len(m_times)
-                channel_results[name] = pd.DataFrame({'Time': m_times, 'Intensity': m_y, 'Dwell': dwells})
+                channel_results[name] = pd.DataFrame({
+                    'Time': m_times, 'Intensity': m_y, 'Dwell': dwells, 'RawAvg': raw_avgs
+                })
             
             theo_df = pd.DataFrame({'Time': t_axis, 'Intensity': y_theoretical})
             return theo_df, channel_results
@@ -9686,40 +9682,44 @@ class ioliteOptimiser(QWidget):
             channel_specs = []
             
             if hasattr(self, 'optimised_results') and self.optimised_results:
-                # Use optimized order
+                # Use optimized order with even settling-time gaps for sequential systems
                 is_simultaneous = (self.icp_tech in ["Multi-Collector", "TOF"])
-                current_offset_s = 0.0
-                
+                ratio = 1.0
+                if hasattr(self, 'last_sync') and self.last_sync:
+                    orig_at = self.last_sync.get('at_actual_s', 0.001) * 1000.0
+                    if orig_at > 0:
+                        ratio = at_ms / orig_at
+
+                raw_specs = []
                 for res in self.optimised_results:
                     ch_name = str(res.get('Isotope', 'Unknown'))
                     dwell_ms = res.get('Final Dwell (ms)', 10.0)
-                    
                     try:
                         if 'Signal CPS' in res:
-                             scale_val = float(res['Signal CPS'])
+                            scale_val = float(res['Signal CPS'])
                         elif 'Resultant SNR' in res:
-                             scale_val = float(res['Resultant SNR'])
+                            scale_val = float(res['Resultant SNR'])
                         else:
-                             scale_val = 1.0
-                    except:
+                            scale_val = 1.0
+                    except Exception:
                         scale_val = 1.0
-                    
-                    ratio = 1.0
-                    if hasattr(self, 'last_sync') and self.last_sync:
-                         orig_at = self.last_sync.get('at_actual_s', 0.001) * 1000.0
-                         if orig_at > 0: ratio = at_ms / orig_at
-                    
                     dwell_s = (dwell_ms * ratio) / 1000.0
-                    
+                    raw_specs.append((ch_name, dwell_s, scale_val))
+
+                n_ch = len(raw_specs)
+                total_dwell_s = sum(d for _, d, _ in raw_specs)
+                settle_s = (max(0.0, at_s - total_dwell_s) / n_ch) if (not is_simultaneous and n_ch > 0) else 0.0
+
+                current_offset_s = 0.0
+                for ch_name, dwell_s, scale_val in raw_specs:
                     channel_specs.append({
                         'name': ch_name,
                         'dwell': dwell_s,
                         'offset': 0.0 if is_simultaneous else current_offset_s,
-                        'scale': scale_val
+                        'scale': scale_val,
                     })
-                    
                     if not is_simultaneous:
-                        current_offset_s += dwell_s
+                        current_offset_s += dwell_s + settle_s
                     
             else:
                 # Fallback: Simultaneous or Equal Sequential
