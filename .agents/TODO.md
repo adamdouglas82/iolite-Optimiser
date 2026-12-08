@@ -26,17 +26,28 @@ This file tracks upcoming tasks, design decisions, and roadmap items that span a
   * **Option A (Official Python API)**: Once added by the iolite team (e.g. `data.unloadLog(path)` or updated `data.unloadFile(path)`), record `logs_before = data.importedLogs()` prior to `data.importData(...)` and unload any newly added laser logs in `logs_after` right after `data.unloadFile(...)`.
   * **Option B (UI Fallback if needed earlier)**: Locate iolite's `FilesBrowser` widget (`objectName == "FilesBrowser"`) and its `logsView` table (`objectName == "logsView"`), select the newly imported laser log row(s), ensure `filesView` does not have focus, and invoke `FilesBrowser.unload()` (which calls `DataManager::unloadLaserLogFile(filePath)` directly without a confirmation dialog), with `data.resetSession()` as a fallback when `not files_before and not logs_before`.
 
-### 3. [ ] Pulse Train Simulator (v1.1.3): 8:2 Dual-Panel Ripple Envelope & Phase-Folded Pulse View
+### 3. [ ] Pulse Train Simulator (v1.1.3): 8:2 Dual-Panel Ripple Envelope & Single-Pulse Panel
 
-* **Description**: Add an 8:2 dual-panel layout to the Pulse Train Simulator tab (matching the SPR tab's Composite Peak layout) to visualise aliasing against the steady-state theoretical pulse ripple without the dense grey wall when zoomed out.
-* **Left Panel (80% width — Theoretical Envelope Corridor)**:
-  * Plot each channel at its true integrated average (`RawAvg`) on the same scale as the theoretical pulse curve (rather than independently normalising each channel to `1.0`).
-  * Frame Y to the steady-state theoretical ripple band (trough minimum to peak maximum, plus margin) with dashed High/Low boundary lines and a subtle shaded corridor between them when zoomed out, revealing individual pulses on zoom-in.
-* **Right Panel (20% width — Phase-Folded Single Pulse Cycle)**:
-  * Fold steady-state channel measurements modulo one laser pulse period (`0` to `1 / RepRate`), showing a single steady-state theoretical pulse cycle (`t_mid` vs true `y_avg`) synced to the left panel's Y-axis.
-  * Support the `Overlay:` modes (`Off`, `Area Fill`, `Dwell Boxes`, `Curve Highlight`) with clean wrap-around across the `0..period` boundary:
-    * **Synchronised mode**: Show each channel's fixed phase window on the pulse.
-    * **Aliased mode**: Keep the crisp phase dots and highlight the single cycle nearest the centre of the left plot's current X viewport (with a subtle vertical reference line on the left plot) so panning slides each channel's window live across the pulse.
+* **Status**:
+  * **Implemented in working tree**:
+    * `View:` dropdown (`Full Run` vs `Ripple Band`) with `RawAvg` scaling, dashed high/low ripple corridor, X-axis clamping, dynamic theoretical pulse reveal at `<= 15` visible cycles (removing shaded corridor on zoom-in), and fixed Ripple Band Y-axis limits across legend toggles.
+    * Smart X/Y zoom preservation when adjusting simulation parameters under unchanged background/signal durations.
+    * `Overlay:` (`Area Fill` default) and marker suppression (`15 < n_vis <= 250` when overlays are active).
+    * Optimisation-matched channel colours across `pulse_plot` and `pulse_phase_plot`.
+    * Initial 8:2 dual-panel prototype (`pulse_phase_plot`).
+  * **Pending Right-Panel UI Polish**:
+    * Hide Y-axis tick labels, ticks, and subticks on `pulse_phase_plot` (`tickLabels`, `ticks`, `subTicks` = `False`) to match `spr_comp_plot`.
+    * Keep `iRangeDrag` and `iRangeZoom` permanently `False` on `pulse_phase_plot` after `_style_qcp_plot` calls inside `update_pulse_plot` and `apply_theme`.
+
+* **Design Decision Needed for Right-Hand Panel (`20%` width)**:
+  * **Option A — Single Washout Peak Timing View (`0` to full washout time, e.g. `0–50 ms`)**:
+    * Plot the original isolated SPR washout peak (`0` to `1` normalised intensity) with each sequential ICP-MS channel's dwell window drawn at its true offset (`offset` to `offset + dwell`, repeating each `AT` cycle when `AT < washout`).
+    * Keeps channel areas cleanly separated side-by-side with zero overlap, directly illustrating how much dwell time each channel receives across one washout peak.
+  * **Option B — Modulo / Phase-Folded Ripple Cycle (`0` to `1 / RepRate`, e.g. `0–8 ms`)**:
+    * Fold steady-state channel measurements modulo one laser pulse period (`1 / RepRate`) onto one cycle of the steady-state summed ripple to highlight aliasing and dwell averaging.
+    * Note: Because `AT > 1 / RepRate` wraps all channels into `0..period`, multi-channel fills overlap; would need phase dots by default and `Area Fill` / `Dwell Boxes` only when a single channel is isolated in the legend (or dots only).
+  * **Option C — Switchable Mode**:
+    * Add a compact selector above the right-hand panel to toggle between `Washout Timing` (default) and `Ripple Phase`.
 
 ---
 
