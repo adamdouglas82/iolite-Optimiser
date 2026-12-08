@@ -7508,6 +7508,41 @@ class ioliteOptimiser(QWidget):
                 g_ov.setData(xs, ys)
             state[id(g_ov)] = cache_key
 
+    def _update_pulse_ripple_theo_vis(self):
+        g_theo = getattr(self, '_pulse_ripple_theo_graph', None)
+        ref_times = getattr(self, '_pulse_ripple_ref_times', None)
+        plot = getattr(self, 'pulse_plot', None)
+        if g_theo is None or ref_times is None or plot is None or len(ref_times) == 0:
+            return
+        if "Theoretical (Pulse Stream)" in getattr(self, 'pulse_hidden_channels', set()):
+            self._set_graph_visible(g_theo, False)
+            return
+        xr = self._get_qcp_range(plot.bottom())
+        if xr is None:
+            show_theo = False
+        else:
+            i0 = int(np.searchsorted(ref_times, xr[0], side='left'))
+            i1 = int(np.searchsorted(ref_times, xr[1], side='right'))
+            n_vis = i1 - i0
+            show_theo = (n_vis <= 15)
+        self._set_graph_visible(g_theo, show_theo)
+
+        env_graphs = getattr(self, '_pulse_ripple_env_graphs', None)
+        env_fills = getattr(self, '_pulse_ripple_env_fill', None)
+        if env_graphs and env_fills and show_theo != getattr(self, '_pulse_ripple_zoomed_in', None):
+            self._pulse_ripple_zoomed_in = show_theo
+            g_env_hi, g_env_lo = env_graphs
+            env_fill, bg_col = env_fills
+            try:
+                if show_theo:
+                    g_env_hi.brush = QBrush()
+                    g_env_lo.brush = QBrush()
+                else:
+                    g_env_hi.brush = QBrush(env_fill)
+                    g_env_lo.brush = QBrush(bg_col)
+            except Exception:
+                pass
+
     def _wire_legend_bar(self, legend_bar, entries, plot, plot_key, chk_rescale=None, hidden_set=None):
         """
         Populate or update in-place a WrappingLegendBar with interactive LegendItemWidgets.
@@ -7530,6 +7565,7 @@ class ioliteOptimiser(QWidget):
             if series_attr:
                 self._update_plot_adaptive_sampling(plot, getattr(self, series_attr, []))
             if plot_key == 'pulse':
+                self._update_pulse_ripple_theo_vis()
                 self._update_pulse_overlays()
             if self._get_y_scale_mode(plot_key) != "Manual":
                 self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key=plot_key)
@@ -7633,12 +7669,33 @@ class ioliteOptimiser(QWidget):
                     self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='opt', replot=False)
                 self._replot_queued(getattr(self, 'opt_plot', None))
             elif plot_key == 'pulse':
-                self._update_plot_adaptive_sampling(getattr(self, 'pulse_plot', None), getattr(self, '_pulse_plot_series', []))
+                pulse_plot = getattr(self, 'pulse_plot', None)
+                bounds = getattr(self, '_pulse_ripple_xbounds', None)
+                if bounds is not None and pulse_plot is not None:
+                    xr = self._get_qcp_range(pulse_plot.bottom())
+                    b_lo, b_hi = bounds
+                    if xr is not None and b_hi > b_lo:
+                        lo, hi = xr
+                        w = hi - lo
+                        max_w = b_hi - b_lo
+                        if w >= max_w:
+                            lo, hi = b_lo, b_hi
+                        else:
+                            if lo < b_lo:
+                                lo = b_lo
+                                hi = b_lo + w
+                            elif hi > b_hi:
+                                hi = b_hi
+                                lo = b_hi - w
+                        if abs(lo - xr[0]) > 1e-12 or abs(hi - xr[1]) > 1e-12:
+                            self._set_qcp_range(pulse_plot.bottom(), lo, hi)
+                self._update_plot_adaptive_sampling(pulse_plot, getattr(self, '_pulse_plot_series', []))
+                self._update_pulse_ripple_theo_vis()
                 self._update_pulse_markers()
                 self._update_pulse_overlays()
                 if self._get_y_scale_mode('pulse') == "Fit View":
                     self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='pulse', replot=False)
-                self._replot_queued(getattr(self, 'pulse_plot', None))
+                self._replot_queued(pulse_plot)
         finally:
             self._range_guard.discard(plot_key)
 
@@ -7827,7 +7884,8 @@ class ioliteOptimiser(QWidget):
                 self._rebuild_spr_items()
 
         y_mode = self._get_y_scale_mode(plot_key)
-        if rescale_y or y_mode != "Manual":
+        is_pulse_ripple = (plot_key == 'pulse' and getattr(self, '_pulse_ripple_xbounds', None) is not None)
+        if not is_pulse_ripple and (rescale_y or y_mode != "Manual"):
             xr = self._get_qcp_range(plot.bottom()) if y_mode == "Fit View" else None
             ymin, ymax = float('inf'), float('-inf')
             found_visible = False
@@ -9809,9 +9867,18 @@ class ioliteOptimiser(QWidget):
         
         lbl_ys_pulse, self.cmb_y_scale_pulse = self._create_y_scale_combo('pulse', default_mode="Fit Traces")
         
-        self.chk_show_bg = QCheckBox("Show Background")
-        self.chk_show_bg.setChecked(True)
-        self.chk_show_bg.toggled.connect(lambda: self.update_pulse_plot(preserve_zoom=False))
+        lbl_pulse_view = QLabel("View:")
+        self.cmb_pulse_view = QComboBox()
+        self.cmb_pulse_view.addItems(["Full Run", "Ripple Band"])
+        view_tip = (
+            "Pulse train display view:\n"
+            "• Full Run: Show the full time series including background and washout regions.\n"
+            "• Ripple Band: Frame the steady-state plateau between the theoretical high/low envelope lines, "
+            "plotting each channel at its true integrated height on the theoretical scale (reveals individual pulses on zoom-in)."
+        )
+        lbl_pulse_view.setToolTip(view_tip)
+        self.cmb_pulse_view.setToolTip(view_tip)
+        self.cmb_pulse_view.currentTextChanged.connect(lambda *_: self.update_pulse_plot(preserve_zoom=False))
 
         self.cmb_pulse_overlay = QComboBox()
         self.cmb_pulse_overlay.addItems(["Off", "Area Fill", "Dwell Boxes", "Curve Highlight"])
@@ -9824,7 +9891,9 @@ class ioliteOptimiser(QWidget):
         h_ctrl.addSpacing(8)
         h_ctrl.addWidget(lbl_ys_pulse)
         h_ctrl.addWidget(self.cmb_y_scale_pulse)
-        h_ctrl.addWidget(self.chk_show_bg)
+        h_ctrl.addSpacing(8)
+        h_ctrl.addWidget(lbl_pulse_view)
+        h_ctrl.addWidget(self.cmb_pulse_view)
         h_ctrl.addSpacing(8)
         h_ctrl.addWidget(QLabel("Overlay:"))
         h_ctrl.addWidget(self.cmb_pulse_overlay)
@@ -10192,9 +10261,16 @@ class ioliteOptimiser(QWidget):
                 self._pulse_overlay_graphs = []
                 self._pulse_overlay_state = {}
                 self._pulse_theo_xy = None
+                self._pulse_ripple_theo_graph = None
+                self._pulse_ripple_ref_times = None
+                self._pulse_ripple_env_graphs = None
+                self._pulse_ripple_env_fill = None
+                self._pulse_ripple_xbounds = None
+                self._pulse_ripple_zoomed_in = None
 
                 norm = bool(self._get(self.chk_norm_pulse, 'isChecked'))
-                show_bg = bool(self._get(self.chk_show_bg, 'isChecked'))
+                view_mode = self._get(getattr(self, 'cmb_pulse_view', None), 'currentText') or "Full Run"
+                is_ripple = (view_mode == "Ripple Band")
 
                 if not hasattr(self, 'pulse_hidden_channels'):
                     self.pulse_hidden_channels = set()
@@ -10229,8 +10305,11 @@ class ioliteOptimiser(QWidget):
                 sig_s = float(self._get(self.spin_pulse_sig, 'value') or 0.0)
                 t_min_crop = bg_s + 5.0
                 t_max_crop = bg_s + sig_s - 5.0
+                if t_max_crop <= t_min_crop:
+                    t_min_crop = bg_s + 0.15 * sig_s
+                    t_max_crop = bg_s + 0.85 * sig_s
 
-                if not show_bg:
+                if is_ripple:
                     mask_theo = (t_theo >= t_min_crop) & (t_theo <= t_max_crop)
                     theo_sig_max = float(np.max(y_theo[mask_theo])) if np.any(mask_theo) else own_theo_max
                     theo_scale_factor = 1.0 / (theo_sig_max if theo_sig_max > 0 else 1.0)
@@ -10241,14 +10320,57 @@ class ioliteOptimiser(QWidget):
                 y_theo = y_theo * theo_scale_factor
                 self._pulse_theo_xy = (t_theo, y_theo)
 
+                if is_ripple and len(t_theo) > 0:
+                    mask_theo = (t_theo >= t_min_crop) & (t_theo <= t_max_crop)
+                    if np.any(mask_theo):
+                        theo_hi = float(np.max(y_theo[mask_theo]))
+                        theo_lo = float(np.min(y_theo[mask_theo]))
+                    else:
+                        theo_hi = float(np.max(y_theo))
+                        theo_lo = float(np.min(y_theo))
+                else:
+                    theo_hi, theo_lo = 1.0, 0.0
+
                 overlay_mode = self._get(getattr(self, 'cmb_pulse_overlay', None), 'currentText') or "Off"
 
-                y_label = "Normalised Intensity (Signal Overlay)" if not show_bg else ("Normalised Intensity" if norm else "Intensity")
+                y_label = "Normalised Intensity (Theoretical Scale)" if is_ripple else ("Normalised Intensity" if norm else "Intensity")
                 self._style_qcp_plot(
                     self.pulse_plot, "Time (s)", y_label, theme,
                     show_y_grid=True,
                     allow_y_pan_zoom=bool(self._get(self.chk_y_zoom_pulse, 'isChecked'))
                 )
+
+                theo_vis = ("Theoretical (Pulse Stream)" not in self.pulse_hidden_channels)
+                theo_leg_graphs = []
+                if is_ripple and len(t_theo) > 0:
+                    env_xs = np.array([t_min_crop, t_max_crop], dtype=float)
+                    env_col = QColor(180, 180, 180, 150) if theme['is_dark'] else QColor(110, 110, 110, 150)
+                    env_fill = QColor(180, 180, 180, 32) if theme['is_dark'] else QColor(110, 110, 110, 28)
+
+                    g_env_hi = self.pulse_plot.addGraph()
+                    g_env_hi.setData(env_xs, np.array([theo_hi, theo_hi], dtype=float))
+                    self._style_qcp_graph(g_env_hi, env_col, lw=1.2, pen_style=Qt.DashLine)
+                    try:
+                        g_env_hi.brush = QBrush(env_fill)
+                    except Exception:
+                        pass
+                    self._set_graph_visible(g_env_hi, theo_vis)
+                    self._pulse_plot_series.append((g_env_hi, None, None, True))
+
+                    g_env_lo = self.pulse_plot.addGraph()
+                    g_env_lo.setData(env_xs, np.array([theo_lo, theo_lo], dtype=float))
+                    self._style_qcp_graph(g_env_lo, env_col, lw=1.2, pen_style=Qt.DashLine)
+                    try:
+                        g_env_lo.brush = QBrush(theme['bg_col'])
+                    except Exception:
+                        pass
+                    self._set_graph_visible(g_env_lo, theo_vis)
+                    self._pulse_plot_series.append((g_env_lo, None, None, True))
+
+                    self._pulse_ripple_env_graphs = (g_env_hi, g_env_lo)
+                    self._pulse_ripple_env_fill = (env_fill, theme['bg_col'])
+                    self._pulse_ripple_xbounds = (float(t_min_crop), float(t_max_crop))
+                    theo_leg_graphs.extend([g_env_hi, g_env_lo])
 
                 # Plot Theoretical once (Faint background)
                 theo_col = QColor(150, 150, 150, 95)
@@ -10256,14 +10378,17 @@ class ioliteOptimiser(QWidget):
                 g_theo.setName("Theoretical (Pulse Stream)")
                 g_theo.setData(t_theo, y_theo)
                 self._style_qcp_graph(g_theo, theo_col, lw=1.0)
-                self._set_graph_visible(g_theo, "Theoretical (Pulse Stream)" not in self.pulse_hidden_channels)
-                self._pulse_plot_series.append((g_theo, t_theo, y_theo, False))
+                self._set_graph_visible(g_theo, False if is_ripple else theo_vis)
+                self._pulse_plot_series.append((g_theo, t_theo, y_theo, is_ripple))
+                if is_ripple:
+                    self._pulse_ripple_theo_graph = g_theo
+                theo_leg_graphs.append(g_theo)
 
                 legend_entries = [{
                     'label': "Theoretical (Pulse Stream)",
                     'colour': "#888888",
                     'icon_style': 'line',
-                    'graphs': [g_theo],
+                    'graphs': theo_leg_graphs,
                     'hidable': True,
                 }]
 
@@ -10274,12 +10399,16 @@ class ioliteOptimiser(QWidget):
                     col_hex = colors[idx % len(colors)]
                     ch_vis = (iso not in self.pulse_hidden_channels)
                     ch_graphs = []
+                    if is_ripple and self._pulse_ripple_ref_times is None and len(t_meas) > 0:
+                        self._pulse_ripple_ref_times = t_meas
+
+                    raw_avgs_ov = np.asarray(meas_df['RawAvg'].values, dtype=float) if 'RawAvg' in meas_df.columns else None
 
                     if len(t_meas) > 0 and 'Dwell' in meas_df.columns:
                         dwells_arr = np.asarray(meas_df['Dwell'].values, dtype=float)
                         t_starts_ov = t_meas - dwells_arr
-                        raw_avgs_ov = np.asarray(meas_df['RawAvg'].values, dtype=float) if 'RawAvg' in meas_df.columns else np.zeros_like(t_meas)
-                        box_avgs_ov = raw_avgs_ov * theo_scale_factor
+                        ov_avgs = raw_avgs_ov if raw_avgs_ov is not None else np.zeros_like(t_meas)
+                        box_avgs_ov = ov_avgs * theo_scale_factor
 
                         g_ov = self.pulse_plot.addGraph()
                         try:
@@ -10291,10 +10420,13 @@ class ioliteOptimiser(QWidget):
                         self._pulse_overlay_graphs.append((g_ov, t_starts_ov, t_meas, box_avgs_ov, col_hex))
                         ch_graphs.append(g_ov)
 
-                    if not show_bg:
-                        mask_meas = (t_meas >= t_min_crop) & (t_meas <= t_max_crop)
-                        meas_sig_max = float(np.nanmax(y_meas[mask_meas])) if np.any(mask_meas) else (float(np.max(y_meas)) if len(y_meas) > 0 else 1.0)
-                        y_meas = y_meas / (meas_sig_max if meas_sig_max > 0 else 1.0)
+                    if is_ripple:
+                        if raw_avgs_ov is not None:
+                            y_meas = raw_avgs_ov * theo_scale_factor
+                        else:
+                            mask_meas = (t_meas >= t_min_crop) & (t_meas <= t_max_crop)
+                            meas_sig_max = float(np.nanmax(y_meas[mask_meas])) if np.any(mask_meas) else (float(np.max(y_meas)) if len(y_meas) > 0 else 1.0)
+                            y_meas = y_meas / (meas_sig_max if meas_sig_max > 0 else 1.0)
                     elif norm:
                         own_max = float(np.max(y_meas)) if len(y_meas) > 0 else 1.0
                         if own_max > 0:
@@ -10330,37 +10462,17 @@ class ioliteOptimiser(QWidget):
                         self._set_qcp_range(self.pulse_plot.left(), old_ylim[0], old_ylim[1])
                     finally:
                         self._range_guard.discard('pulse')
-                elif not show_bg:
-                    t_low = t_min_crop - 2.5
-                    t_high = t_max_crop + 2.5
+                elif is_ripple:
+                    t_low = float(t_min_crop)
+                    t_high = float(t_max_crop)
                     self._range_guard.add('pulse')
                     try:
                         self._set_qcp_range(self.pulse_plot.bottom(), t_low, t_high)
                     finally:
                         self._range_guard.discard('pulse')
 
-                    all_signal_plateau_y = []
-                    for iso, (_, m_df) in self.pulse_results.items():
-                        tm = m_df['Time'].values
-                        ym = m_df['Intensity'].values
-                        mask_m_stable = (tm >= t_min_crop) & (tm <= t_max_crop)
-                        if not np.any(mask_m_stable):
-                            continue
-                        m_max = np.nanmax(ym[mask_m_stable])
-                        if m_max <= 0:
-                            m_max = 1.0
-                        all_signal_plateau_y.extend(ym[mask_m_stable] / m_max)
-
-                    if all_signal_plateau_y:
-                        y_min_data = float(np.nanmin(all_signal_plateau_y))
-                        y_max_data = float(np.nanmax(all_signal_plateau_y))
-                        data_range = y_max_data - y_min_data
-                        if data_range <= 0:
-                            data_range = 0.001
-                        H = data_range / 0.9
-                        y_top = y_max_data + 0.05 * H
-                        y_bottom = y_top - H
-                        self._set_qcp_range(self.pulse_plot.left(), y_bottom, y_top)
+                    span = max(theo_hi - theo_lo, 0.01)
+                    self._set_qcp_range(self.pulse_plot.left(), theo_lo - 0.12 * span, theo_hi + 0.12 * span)
                 else:
                     self.rescale_to_visible(
                         rescale_x=True,
@@ -10369,6 +10481,7 @@ class ioliteOptimiser(QWidget):
                     )
 
                 self._update_plot_adaptive_sampling(self.pulse_plot, self._pulse_plot_series)
+                self._update_pulse_ripple_theo_vis()
                 self._update_pulse_markers()
                 self._apply_pulse_overlay_style(overlay_mode)
                 self._update_pulse_overlays()
