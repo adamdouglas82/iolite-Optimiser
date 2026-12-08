@@ -7313,6 +7313,36 @@ class ioliteOptimiser(QWidget):
         except Exception:
             pass
 
+    def _update_pulse_markers(self):
+        plot = getattr(self, 'pulse_plot', None)
+        marker_entries = getattr(self, '_pulse_marker_graphs', None)
+        if plot is None or not marker_entries:
+            return
+        xr = self._get_qcp_range(plot.bottom())
+        for entry in marker_entries:
+            g, x_arr, col, cur_state = entry
+            if x_arr is None or len(x_arr) == 0:
+                continue
+            n_vis = len(x_arr)
+            if xr is not None and n_vis > 2:
+                try:
+                    if x_arr[0] <= x_arr[-1]:
+                        i0 = int(np.searchsorted(x_arr, xr[0], side='left'))
+                        i1 = int(np.searchsorted(x_arr, xr[1], side='right'))
+                        n_vis = max(0, i1 - i0)
+                except Exception:
+                    n_vis = len(x_arr)
+            show_mkr = (n_vis <= 250)
+            if show_mkr != cur_state:
+                entry[3] = show_mkr
+                try:
+                    if show_mkr:
+                        g.setScatterStyle("ssDisc", 5, col, col)
+                    else:
+                        g.setScatterStyle("ssNone", 0, col, col)
+                except Exception:
+                    pass
+
     def _wire_legend_bar(self, legend_bar, entries, plot, plot_key, chk_rescale=None, hidden_set=None):
         """
         Populate or update in-place a WrappingLegendBar with interactive LegendItemWidgets.
@@ -7437,6 +7467,7 @@ class ioliteOptimiser(QWidget):
                 self._replot_queued(getattr(self, 'opt_plot', None))
             elif plot_key == 'pulse':
                 self._update_plot_adaptive_sampling(getattr(self, 'pulse_plot', None), getattr(self, '_pulse_plot_series', []))
+                self._update_pulse_markers()
                 if self._get_y_scale_mode('pulse') == "Fit View":
                     self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='pulse', replot=False)
                 self._replot_queued(getattr(self, 'pulse_plot', None))
@@ -9859,6 +9890,7 @@ class ioliteOptimiser(QWidget):
                 self.pulse_plot.clearPlottables()
                 self.pulse_plot.clearItems()
                 self._pulse_plot_series = []
+                self._pulse_marker_graphs = []
 
                 norm = bool(self._get(self.chk_norm_pulse, 'isChecked'))
                 show_bg = bool(self._get(self.chk_show_bg, 'isChecked'))
@@ -9952,9 +9984,10 @@ class ioliteOptimiser(QWidget):
                     g_meas = self.pulse_plot.addGraph()
                     g_meas.setName(f"{iso}")
                     g_meas.setData(t_meas, y_meas)
-                    self._style_qcp_graph(g_meas, col_hex, lw=2.0, scatter_shape="ssDisc", scatter_size=5)
+                    self._style_qcp_graph(g_meas, col_hex, lw=2.0)
                     self._set_graph_visible(g_meas, ch_vis)
                     self._pulse_plot_series.append((g_meas, t_meas, y_meas, False))
+                    self._pulse_marker_graphs.append([g_meas, t_meas, QColor(col_hex), None])
                     ch_graphs.append(g_meas)
 
                     legend_entries.append({
@@ -10017,6 +10050,7 @@ class ioliteOptimiser(QWidget):
                     )
 
                 self._update_plot_adaptive_sampling(self.pulse_plot, self._pulse_plot_series)
+                self._update_pulse_markers()
                 self.pulse_plot.replot()
             finally:
                 if pulse_cont is not None:
