@@ -98,8 +98,16 @@ from iolite.QtGui import (QAction, QSizePolicy, QWidget, QLabel, QDoubleSpinBox,
                           QDialog, QPushButton, QScrollArea, QSplitter, QFrame, 
                           QLineEdit, QTabWidget, QStackedWidget, QApplication, QPalette, QColor,
                           QListWidget, QTextEdit, QInputDialog, QMessageBox,
-                          QFileDialog, QDesktopServices)
-from iolite.QtCore import Qt, QTimer, QUrl
+                          QFileDialog, QDesktopServices, QPen, QBrush, QPainter, QPolygon)
+from iolite.QtCore import Qt, QTimer, QUrl, QPoint
+try:
+    from iolite.QtCore import QMargins
+except ImportError:
+    try:
+        from iolite.QtGui import QMargins
+    except ImportError:
+        QMargins = None
+from iolite.ui import IolitePlotPyInterface as IolitePlot, QCPRange
 
 try:
     data
@@ -2530,6 +2538,215 @@ class DataConfigDialog(QDialog):
         self.done(QDialog.Rejected)
 
 
+def _qt_get(obj, name):
+    """Safely retrieve a Qt attribute that may be exposed as a property or callable method."""
+    if obj is None or not hasattr(obj, name):
+        return None
+    attr = getattr(obj, name)
+    return attr() if callable(attr) else attr
+
+
+class _LegendIcon(QWidget):
+    """Paints a compact, theme-aware legend swatch (line, square, diamond, or line_dot)."""
+
+    def __init__(self, colour, icon_style="line", parent=None):
+        QWidget.__init__(self, parent)
+        self.colour = QColor(colour)
+        self.icon_style = icon_style
+        self.active = True
+        self.setFixedSize(18, 12)
+
+    def paintEvent(self, ev):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        col = QColor(self.colour)
+        if not self.active:
+            col.setAlpha(65)
+        if self.icon_style == "line":
+            painter.setPen(QPen(col, 2))
+            painter.drawLine(1, 6, 17, 6)
+        elif self.icon_style == "line_dot":
+            painter.setPen(QPen(col, 2))
+            painter.drawLine(1, 6, 17, 6)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(col))
+            painter.drawEllipse(QPoint(9, 6), 3, 3)
+        elif self.icon_style == "square":
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(col))
+            painter.drawRect(5, 2, 8, 8)
+        elif self.icon_style == "diamond":
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(col))
+            poly = QPolygon([QPoint(9, 1), QPoint(14, 6), QPoint(9, 11), QPoint(4, 6)])
+            painter.drawPolygon(poly)
+        painter.end()
+
+
+class LegendItemWidget(QWidget):
+    """Interactive legend pill supporting single-click toggle and double-click isolate."""
+
+    def __init__(self, label, colour_hex, icon_style="line", hidable=True,
+                 on_click=None, on_dblclick=None, parent=None):
+        QWidget.__init__(self, parent)
+        self.label_text = label
+        self.colour_hex = colour_hex
+        self.hidable = hidable
+        self.on_click = on_click
+        self.on_dblclick = on_dblclick
+        self.active = True
+        self.fg_hex = "#e0e0e0"
+
+        if self.hidable:
+            self.setCursor(Qt.PointingHandCursor)
+
+        self._click_timer = QTimer(self)
+        self._click_timer.setSingleShot(True)
+        self._click_timer.setInterval(220)
+        self._click_timer.timeout.connect(self._fire_single_click)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 2, 6, 2)
+        lay.setSpacing(5)
+
+        self.icon_w = _LegendIcon(colour_hex, icon_style, self)
+        lay.addWidget(self.icon_w)
+
+        self.lbl = QLabel(label, self)
+        lay.addWidget(self.lbl)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self._refresh_style()
+
+    def _fire_single_click(self):
+        if self.hidable and self.on_click:
+            self.on_click(self)
+
+    def set_theme(self, fg_hex):
+        self.fg_hex = fg_hex
+        self._refresh_style()
+
+    def set_active(self, active):
+        self.active = bool(active)
+        self.icon_w.active = self.active
+        self._refresh_style()
+        self.icon_w.update()
+
+    def _refresh_style(self):
+        c = QColor(self.fg_hex)
+        if not self.active:
+            c.setAlpha(85)
+        self.lbl.setStyleSheet(
+            f"color: rgba({c.red()},{c.green()},{c.blue()},{c.alpha()}); "
+            f"font-size: 8.5pt; background: transparent;"
+        )
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.LeftButton and self.hidable:
+            self._click_timer.start()
+            ev.accept()
+            return
+        QWidget.mousePressEvent(self, ev)
+
+    def mouseDoubleClickEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            self._click_timer.stop()
+            if self.on_dblclick:
+                self.on_dblclick(self)
+            ev.accept()
+            return
+        QWidget.mouseDoubleClickEvent(self, ev)
+
+
+class WrappingLegendBar(QWidget):
+    """Seamless centred wrapping legend bar above a QCustomPlot widget."""
+
+    def __init__(self, parent=None):
+        QWidget.__init__(self, parent)
+        self._outer = QVBoxLayout(self)
+        self._outer.setContentsMargins(6, 4, 6, 2)
+        self._outer.setSpacing(2)
+        self._items = []
+        self._on_restore_all = None
+        self._last_bg_hex = None
+
+    def set_items(self, items, on_restore_all=None):
+        self.setUpdatesEnabled(False)
+        try:
+            self._clear_rows()
+            self._items = list(items)
+            self._on_restore_all = on_restore_all
+            self._relayout()
+        finally:
+            self.setUpdatesEnabled(True)
+
+    def set_theme(self, bg_hex, fg_hex):
+        if bg_hex != self._last_bg_hex:
+            self._last_bg_hex = bg_hex
+            self.setStyleSheet(f"background-color: {bg_hex}; border: none;")
+        for item in self._items:
+            item.set_theme(fg_hex)
+
+    def _clear_rows(self):
+        for w in self._items:
+            w.hide()
+            w.setParent(None)
+            w.deleteLater()
+        while _qt_get(self._outer, "count") > 0:
+            it = self._outer.takeAt(0)
+            sub = _qt_get(it, "layout") if hasattr(it, "layout") else None
+            if sub:
+                while _qt_get(sub, "count") > 0:
+                    sub.takeAt(0)
+
+    def _relayout(self):
+        self.setUpdatesEnabled(False)
+        try:
+            while _qt_get(self._outer, "count") > 0:
+                it = self._outer.takeAt(0)
+                sub = _qt_get(it, "layout") if hasattr(it, "layout") else None
+                if sub:
+                    while _qt_get(sub, "count") > 0:
+                        sub.takeAt(0)
+            if not self._items:
+                return
+            max_w = max(300, (_qt_get(self, "width") or 600) - 24)
+            cur_row, cur_w, rows = [], 0, []
+            for item in self._items:
+                sh = _qt_get(item, "sizeHint")
+                iw = (_qt_get(sh, "width") or 60) + 8
+                if cur_row and (cur_w + iw > max_w):
+                    rows.append(cur_row)
+                    cur_row = [item]
+                    cur_w = iw
+                else:
+                    cur_row.append(item)
+                    cur_w += iw
+            if cur_row:
+                rows.append(cur_row)
+            for r in rows:
+                hl = QHBoxLayout()
+                hl.setContentsMargins(0, 0, 0, 0)
+                hl.setSpacing(8)
+                hl.addStretch()
+                for item in r:
+                    hl.addWidget(item)
+                hl.addStretch()
+                self._outer.addLayout(hl)
+        finally:
+            self.setUpdatesEnabled(True)
+
+    def resizeEvent(self, ev):
+        QWidget.resizeEvent(self, ev)
+        self._relayout()
+
+    def mouseDoubleClickEvent(self, ev):
+        if ev.button() == Qt.LeftButton and self._on_restore_all:
+            self._on_restore_all()
+            ev.accept()
+            return
+        QWidget.mouseDoubleClickEvent(self, ev)
+
+
 class ioliteOptimiser(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2540,6 +2757,11 @@ class ioliteOptimiser(QWidget):
         self.is_external_data = False
         self._opt_palette_indices = None
         self._opt_axis_limits = None
+        self._opt_plot_series = []
+        self._spr_plot_series = []
+        self._pulse_plot_series = []
+        self._spr_peak_hit_targets = []
+        self._range_guard = set()
         self._suppress_margin_update = False # Flag to prevent margin shudder during rebuilds
         self.dragged_edge = None # For interactive region adjustment
         self.last_opt_rows = 1
@@ -2564,6 +2786,7 @@ class ioliteOptimiser(QWidget):
         
         # Initialize System Theme Early
         self.system_is_dark = self.detect_theme()
+        self.cached_is_dark = self.system_is_dark
         
         # Debounce timer for auto-refresh
         self.refresh_timer = QTimer(self)
@@ -6391,61 +6614,75 @@ class ioliteOptimiser(QWidget):
         except Exception as e:
             IoLog.error(f"iolite Optimiser: Error saving settings: {e}")
 
+    def _get_plot_theme(self):
+        """Return theme colours for IolitePlotPyInterface widgets and wrapping legend bars."""
+        is_dark = bool(getattr(self, 'cached_is_dark', getattr(self, 'system_is_dark', False)))
+        bg_hex = "#141414" if is_dark else "#ffffff"
+        fg_hex = "#e0e0e0" if is_dark else "#202020"
+        return {
+            'is_dark': is_dark,
+            'bg_hex': bg_hex,
+            'fg_hex': fg_hex,
+            'bg_col': QColor(bg_hex),
+            'fg_col': QColor(fg_hex),
+            'grid_col': QColor(255, 255, 255, 38) if is_dark else QColor(0, 0, 0, 32),
+            'bg_shade': QColor(128, 128, 128, 88) if is_dark else QColor(158, 158, 158, 64),
+            'sig_shade': QColor(0, 206, 209, 88) if is_dark else QColor(0, 139, 139, 64),
+            'leg_bg': QColor(24, 24, 24, 200) if is_dark else QColor(255, 255, 255, 210),
+        }
+
     def _get_theme_safe_palette(self, is_opt=False):
         """
-        Generates a 60-color Mega-Palette (b+c+std) with theme-aware lightness 
-        normalization and a fixed Purple (Tab20 Index 8) start.
-        
-        If is_opt is True, it persists the random shuffle order so that 
-        isotope-color assignments remain stable across theme updates.
+        Generates a 60-colour palette with theme-aware lightness normalisation
+        and a fixed Purple (#9467bd) anchor start.
         """
-        # Get raw colors from chained palettes
-        mega_raw = []
-        for cmap_name in ['tab20b', 'tab20c', 'tab20']:
-            mega_raw.extend(list(getattr(plt.cm, cmap_name).colors))
-            
-        # Specific Anchor: Purple from Tab20 (Index 8)
-        anchor_rgb = list(plt.cm.tab20.colors)[8]
-        
-        # Detect Theme (is it dark?)
-        face_col = plt.rcParams['axes.facecolor']
-        rgb_face = mcolors.to_rgb(face_col)
-        is_dark = (sum(rgb_face)/3.0) < 0.5
-        
-        # Contrast Bounds
-        l_min, l_max = (0.55, 0.85) if is_dark else (0.2, 0.6)
-        
+        tab20_rgb = [
+            (0.1216, 0.4667, 0.7059), (0.6824, 0.7804, 0.9098),
+            (1.0000, 0.4980, 0.0549), (1.0000, 0.7333, 0.4706),
+            (0.1725, 0.6275, 0.1725), (0.5961, 0.8745, 0.5412),
+            (0.8392, 0.1529, 0.1569), (1.0000, 0.5961, 0.5882),
+            (0.5804, 0.4039, 0.7412), (0.7725, 0.6902, 0.8353),
+            (0.5490, 0.3373, 0.2941), (0.7686, 0.6118, 0.5804),
+            (0.8902, 0.4667, 0.7608), (0.9686, 0.7137, 0.8235),
+            (0.4980, 0.4980, 0.4980), (0.7804, 0.7804, 0.7804),
+            (0.7373, 0.7412, 0.1333), (0.8588, 0.8588, 0.5529),
+            (0.0902, 0.7451, 0.8118), (0.6196, 0.8549, 0.8980),
+        ]
+        # Expand to 60 distinct RGB tuples using golden-angle hue dispersion
+        mega_raw = list(tab20_rgb)
+        for k in range(40):
+            hue = ((k * 0.618033988749895) + 0.07) % 1.0
+            sat = 0.68 if (k % 2 == 0) else 0.52
+            lit = 0.52 if (k % 3 == 0) else (0.65 if (k % 3 == 1) else 0.40)
+            mega_raw.append(colorsys.hls_to_rgb(hue, lit, sat))
+
+        anchor_idx = 8
+        anchor_rgb = mega_raw[anchor_idx]
+
+        is_dark = bool(getattr(self, 'cached_is_dark', getattr(self, 'system_is_dark', False)))
+        l_min, l_max = (0.55, 0.85) if is_dark else (0.20, 0.60)
+
         def normalise_rgb(c_rgb):
             h, l, s = colorsys.rgb_to_hls(*c_rgb)
             l = max(l_min, min(l_max, l))
-            if is_dark: s = max(0.4, min(1.0, s * 1.1))
-            c_new = colorsys.hls_to_rgb(h, l, s)
-            return mcolors.to_hex(c_new).lower()
+            if is_dark:
+                s = max(0.40, min(1.0, s * 1.1))
+            r, g, b = colorsys.hls_to_rgb(h, l, s)
+            return f"#{int(round(r * 255)):02x}{int(round(g * 255)):02x}{int(round(b * 255)):02x}"
 
-        # Generate normalised anchor
         anchor_hex = normalise_rgb(anchor_rgb)
-        
-        # For the pool, we want stability if is_opt
-        # We store the indices of colors in mega_raw (excluding the anchor)
-        anchor_idx = 48 # tab20[8] in the [b, c, std] chain
-        
+
         if is_opt and self._opt_palette_indices is not None:
-            # Reuse stored shuffle
             indices = self._opt_palette_indices
         else:
-            # Create new shuffle
             indices = [i for i in range(len(mega_raw)) if i != anchor_idx]
             random.shuffle(indices)
             if is_opt:
                 self._opt_palette_indices = indices
-                
-        # Generate final palette
+
         pool = [normalise_rgb(mega_raw[i]) for i in indices]
-        
-        # Ensure anchor is unique (unlikely but safe)
         if anchor_hex in pool:
             pool.remove(anchor_hex)
-            
         return [anchor_hex] + pool
 
     def suggest_formats_from_timestamp(self, timestamp_str, attempted_format):
@@ -7122,6 +7359,628 @@ class ioliteOptimiser(QWidget):
         
         # Force redraw if needed? No, subplots_adjust usually triggers draw if in event loop
         # But update_geometry might be needed
+
+    # --- QCUSTOMPLOT HELPERS & INTERACTION ---
+    @staticmethod
+    def _ev_xy(ev):
+        try:
+            pos = ev.pos()
+            return float(_qt_get(pos, 'x')), float(_qt_get(pos, 'y'))
+        except Exception:
+            return float(_qt_get(ev, 'x') or 0.0), float(_qt_get(ev, 'y') or 0.0)
+
+    @staticmethod
+    def _get_qcp_range(axis):
+        if axis is None:
+            return None
+        try:
+            r = _qt_get(axis, 'range')
+            return float(_qt_get(r, 'lower')), float(_qt_get(r, 'upper'))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _set_qcp_range(axis, lo, hi):
+        if axis is None:
+            return
+        if not (math.isfinite(lo) and math.isfinite(hi)):
+            return
+        if hi <= lo:
+            hi = lo + 1.0
+        axis.range = QCPRange(float(lo), float(hi))
+
+    @staticmethod
+    def _set_graph_visible(graph, visible):
+        if graph is None:
+            return
+        try:
+            graph.setVisible(bool(visible))
+        except Exception:
+            try:
+                graph.visible = bool(visible)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _is_graph_visible(graph):
+        if graph is None:
+            return False
+        vis = _qt_get(graph, 'visible')
+        return True if vis is None else bool(vis)
+
+    def _apply_qcp_pan_zoom_axes(self, plot, allow_y):
+        if plot is None:
+            return
+        try:
+            ar = plot.axisRect()
+            axes = [plot.bottom(), plot.left()] if allow_y else [plot.bottom()]
+            ar.setRangeDragAxes(axes)
+            ar.setRangeZoomAxes(axes)
+        except Exception:
+            pass
+
+    def _style_qcp_plot(self, plot, x_label, y_label, theme, show_y_grid=True, allow_y_pan_zoom=False):
+        if plot is None:
+            return
+        plot.setToolsVisible(False)
+        try:
+            plot.setContextMenuSettingsVisible(False)
+        except Exception:
+            pass
+        plot.setLegendVisible(False)
+        plot.setBackground(theme['bg_col'])
+        plot.setInteraction("iRangeDrag", True)
+        plot.setInteraction("iRangeZoom", True)
+        self._apply_qcp_pan_zoom_axes(plot, allow_y_pan_zoom)
+        try:
+            plot.noAntialiasingOnDrag = False
+        except Exception:
+            pass
+
+        bx = plot.bottom()
+        ly = plot.left()
+        bx.label = x_label
+        ly.label = y_label
+        bx.grid.pen = QPen(Qt.NoPen)
+        bx.grid.zeroLinePen = QPen(Qt.NoPen)
+        ly.grid.pen = QPen(theme['grid_col'], 1, Qt.DotLine) if show_y_grid else QPen(Qt.NoPen)
+        ly.grid.zeroLinePen = QPen(Qt.NoPen)
+
+        for ax in (bx, ly):
+            for attr, val in [
+                ("tickLabelColor", theme['fg_col']),
+                ("labelColor", theme['fg_col']),
+                ("basePen", QPen(theme['fg_col'], 1)),
+                ("tickPen", QPen(theme['fg_col'], 1)),
+                ("subTickPen", QPen(theme['fg_col'], 1)),
+            ]:
+                try:
+                    setattr(ax, attr, val)
+                except Exception:
+                    pass
+
+        if y_label:
+            try:
+                ar = plot.axisRect()
+                cur_m = _qt_get(ar, 'minimumMargins')
+                if QMargins is not None:
+                    min_m = QMargins(95, 8, 12, 42)
+                elif cur_m is not None:
+                    try:
+                        min_m = type(cur_m)(95, 8, 12, 42)
+                    except Exception:
+                        min_m = cur_m
+                        if hasattr(min_m, 'setLeft'):
+                            min_m.setLeft(95)
+                else:
+                    min_m = None
+                if min_m is not None:
+                    ar.minimumMargins = min_m
+            except Exception:
+                pass
+
+    def _style_qcp_graph(self, graph, colour, lw=1.5, pen_style=Qt.SolidLine,
+                         line_style=None, scatter_shape=None, scatter_size=6):
+        col = QColor(colour)
+        graph.setPen(QPen(col, lw, pen_style))
+        if line_style:
+            graph.setLineStyle(line_style)
+        if scatter_shape:
+            graph.setScatterStyle(scatter_shape, scatter_size, col, col)
+        try:
+            graph.antialiased = True
+            graph.antialiasedScatters = True
+            graph.adaptiveSampling = False
+        except Exception:
+            pass
+
+    def _set_container_bg(self, widget, bg_hex):
+        if widget is None:
+            return
+        cache = getattr(self, '_widget_style_cache', None)
+        if cache is None:
+            cache = {}
+            self._widget_style_cache = cache
+        w_id = id(widget)
+        if cache.get(w_id) != bg_hex:
+            cache[w_id] = bg_hex
+            widget.setStyleSheet(f"background-color: {bg_hex};")
+
+    def _set_comp_title_style(self, lbl, theme):
+        if lbl is None:
+            return
+        cache = getattr(self, '_widget_style_cache', None)
+        if cache is None:
+            cache = {}
+            self._widget_style_cache = cache
+        w_id = id(lbl)
+        key = (theme['bg_hex'], theme['fg_hex'])
+        if cache.get(w_id) != key:
+            cache[w_id] = key
+            lbl.setStyleSheet(
+                f"color: {theme['fg_hex']}; font-size: 9pt; font-weight: bold; "
+                f"padding: 4px 0px 2px 0px; background: {theme['bg_hex']};"
+            )
+
+    @staticmethod
+    def _replot_queued(plot):
+        if plot is None:
+            return
+        try:
+            rp = getattr(plot, 'rpQueuedReplot', getattr(IolitePlot, 'rpQueuedReplot', None))
+            if rp is not None:
+                plot.replot(rp)
+                return
+        except Exception:
+            pass
+        plot.replot()
+
+    def _create_vspan_graphs(self, plot, x0, x1, shade_colour):
+        left, right = min(float(x0), float(x1)), max(float(x0), float(x1))
+        x_arr = np.array([left, right], dtype=float)
+        bg_layer = None
+        try:
+            bg_layer = plot.layer("background")
+        except Exception:
+            pass
+
+        pair = []
+        for y_val in (1e12, -1e12):
+            g = plot.addGraph()
+            g.setData(x_arr, np.array([y_val, y_val], dtype=float))
+            g.setPen(QPen(Qt.NoPen))
+            try:
+                g.setBrush(QBrush(shade_colour))
+            except Exception:
+                try:
+                    g.brush = QBrush(shade_colour)
+                except Exception:
+                    pass
+            try:
+                g.antialiased = False
+                g.adaptiveSampling = False
+            except Exception:
+                pass
+            if bg_layer is not None:
+                try:
+                    g.setLayer(bg_layer)
+                except Exception:
+                    pass
+            pair.append(g)
+        return tuple(pair)
+
+    @staticmethod
+    def _update_vspan_graphs(pair, x0, x1):
+        if not pair:
+            return
+        left, right = min(float(x0), float(x1)), max(float(x0), float(x1))
+        x_arr = np.array([left, right], dtype=float)
+        pair[0].setData(x_arr, np.array([1e12, 1e12], dtype=float))
+        pair[1].setData(x_arr, np.array([-1e12, -1e12], dtype=float))
+
+    def _update_plot_adaptive_sampling(self, plot, series):
+        if plot is None or not series:
+            return
+        xr = self._get_qcp_range(plot.bottom())
+        for graph, x_arr, _y_arr, exclude in series:
+            if exclude or x_arr is None or len(x_arr) == 0 or not self._is_graph_visible(graph):
+                continue
+            n_total = len(x_arr)
+            n_vis = n_total
+            if xr is not None and n_total > 2:
+                try:
+                    if x_arr[0] <= x_arr[-1]:
+                        i0 = int(np.searchsorted(x_arr, xr[0], side='left'))
+                        i1 = int(np.searchsorted(x_arr, xr[1], side='right'))
+                        n_vis = max(0, i1 - i0)
+                except Exception:
+                    n_vis = n_total
+            try:
+                graph.adaptiveSampling = (n_vis > 100000)
+            except Exception:
+                pass
+        try:
+            plot.noAntialiasingOnDrag = False
+        except Exception:
+            pass
+
+    def _update_pulse_markers(self):
+        plot = getattr(self, 'pulse_plot', None)
+        marker_entries = getattr(self, '_pulse_marker_graphs', None)
+        if plot is None or not marker_entries:
+            return
+        xr = self._get_qcp_range(plot.bottom())
+        for entry in marker_entries:
+            g, x_arr, col, cur_state = entry
+            if x_arr is None or len(x_arr) == 0:
+                continue
+            n_vis = len(x_arr)
+            if xr is not None and n_vis > 2:
+                try:
+                    if x_arr[0] <= x_arr[-1]:
+                        i0 = int(np.searchsorted(x_arr, xr[0], side='left'))
+                        i1 = int(np.searchsorted(x_arr, xr[1], side='right'))
+                        n_vis = max(0, i1 - i0)
+                except Exception:
+                    n_vis = len(x_arr)
+            show_mkr = (n_vis <= 250)
+            if show_mkr != cur_state:
+                entry[3] = show_mkr
+                try:
+                    if show_mkr:
+                        g.setScatterStyle("ssDisc", 5, col, col)
+                    else:
+                        g.setScatterStyle("ssNone", 0, col, col)
+                except Exception:
+                    pass
+
+    def _apply_pulse_overlay_style(self, mode=None):
+        overlays = getattr(self, '_pulse_overlay_graphs', None)
+        if not overlays:
+            return
+        if mode is None:
+            mode = self._get(getattr(self, 'cmb_pulse_overlay', None), 'currentText') or "Off"
+        state = getattr(self, '_pulse_overlay_state', None)
+        if state is None:
+            self._pulse_overlay_state = {}
+            state = self._pulse_overlay_state
+        empty_arr = np.array([], dtype=float)
+        for g_ov, _t_starts, _t_ends, _box_avgs, col_hex in overlays:
+            ov_col = QColor(col_hex)
+            ov_fill = QColor(ov_col.red(), ov_col.green(), ov_col.blue(), 95)
+            if mode == "Area Fill":
+                self._style_qcp_graph(g_ov, ov_col, lw=1.5)
+                try:
+                    g_ov.brush = QBrush(ov_fill)
+                except Exception:
+                    pass
+            elif mode == "Dwell Boxes":
+                self._style_qcp_graph(g_ov, ov_col, lw=2.0)
+                try:
+                    g_ov.brush = QBrush(ov_fill)
+                except Exception:
+                    pass
+            elif mode == "Curve Highlight":
+                self._style_qcp_graph(g_ov, ov_col, lw=3.0)
+                try:
+                    g_ov.brush = QBrush()
+                except Exception:
+                    pass
+            else:
+                try:
+                    g_ov.brush = QBrush()
+                except Exception:
+                    pass
+                g_ov.setData(empty_arr, empty_arr)
+                state[id(g_ov)] = None
+
+    def _on_pulse_overlay_changed(self, *_args):
+        self._apply_pulse_overlay_style()
+        self._update_pulse_overlays()
+        self._replot_queued(getattr(self, 'pulse_plot', None))
+
+    def _update_pulse_overlays(self):
+        plot = getattr(self, 'pulse_plot', None)
+        overlays = getattr(self, '_pulse_overlay_graphs', None)
+        theo_xy = getattr(self, '_pulse_theo_xy', None)
+        if plot is None or not overlays or not theo_xy:
+            return
+        mode = self._get(getattr(self, 'cmb_pulse_overlay', None), 'currentText') or "Off"
+        if mode == "Off":
+            return
+        t_theo, y_theo = theo_xy
+        if len(t_theo) < 2:
+            return
+        xr = self._get_qcp_range(plot.bottom())
+        x_lo, x_hi = xr if xr is not None else (float(t_theo[0]), float(t_theo[-1]))
+
+        state = getattr(self, '_pulse_overlay_state', None)
+        if state is None:
+            self._pulse_overlay_state = {}
+            state = self._pulse_overlay_state
+        empty_arr = np.array([], dtype=float)
+        max_vis_windows = 15
+
+        for g_ov, t_starts, t_ends, box_avgs, _col_hex in overlays:
+            if not self._is_graph_visible(g_ov):
+                continue
+            if len(t_starts) == 0:
+                if state.get(id(g_ov), 'unset') is not None:
+                    g_ov.setData(empty_arr, empty_arr)
+                    state[id(g_ov)] = None
+                continue
+            i0 = int(np.searchsorted(t_ends, x_lo, side='left'))
+            i1 = int(np.searchsorted(t_starts, x_hi, side='right'))
+            n_vis = i1 - i0
+            if n_vis <= 0 or n_vis > max_vis_windows:
+                if state.get(id(g_ov), 'unset') is not None:
+                    g_ov.setData(empty_arr, empty_arr)
+                    state[id(g_ov)] = None
+                continue
+
+            cache_key = (mode, i0, i1)
+            if state.get(id(g_ov)) == cache_key:
+                continue
+
+            ts_vis = t_starts[i0:i1]
+            te_vis = t_ends[i0:i1]
+            next_ts = np.empty(n_vis, dtype=float)
+            if n_vis > 1:
+                next_ts[:-1] = ts_vis[1:]
+            next_ts[-1] = t_starts[i1] if i1 < len(t_starts) else (te_vis[-1] + 1e-6)
+            gaps = next_ts - te_vis
+            t_gaps = np.where(gaps > 0.0, te_vis + 0.5 * gaps, te_vis + 1e-9)
+
+            if mode == "Dwell Boxes":
+                xs = np.empty(n_vis * 3, dtype=float)
+                ys = np.empty(n_vis * 3, dtype=float)
+                xs[0::3] = ts_vis
+                xs[1::3] = te_vis
+                xs[2::3] = t_gaps
+                ys[0::3] = box_avgs[i0:i1]
+                ys[1::3] = box_avgs[i0:i1]
+                ys[2::3] = np.nan
+                g_ov.setData(xs, ys)
+            else:
+                j0s = np.searchsorted(t_theo, ts_vis, side='right')
+                j1s = np.searchsorted(t_theo, te_vis, side='left')
+                counts = np.maximum(0, j1s - j0s)
+                y_starts = np.interp(ts_vis, t_theo, y_theo)
+                y_ends = np.interp(te_vis, t_theo, y_theo)
+                total_len = int(np.sum(counts)) + 3 * n_vis
+                xs = np.empty(total_len, dtype=float)
+                ys = np.empty(total_len, dtype=float)
+                pos = 0
+                for k in range(n_vis):
+                    m = int(counts[k])
+                    xs[pos] = ts_vis[k]
+                    ys[pos] = y_starts[k]
+                    if m > 0:
+                        j0 = int(j0s[k])
+                        j1 = int(j1s[k])
+                        xs[pos + 1:pos + 1 + m] = t_theo[j0:j1]
+                        ys[pos + 1:pos + 1 + m] = y_theo[j0:j1]
+                    xs[pos + 1 + m] = te_vis[k]
+                    ys[pos + 1 + m] = y_ends[k]
+                    xs[pos + 2 + m] = t_gaps[k]
+                    ys[pos + 2 + m] = np.nan
+                    pos += m + 3
+                g_ov.setData(xs, ys)
+            state[id(g_ov)] = cache_key
+
+    def _wire_legend_bar(self, legend_bar, entries, plot, plot_key, chk_rescale=None, hidden_set=None):
+        """
+        Populate or update in-place a WrappingLegendBar with interactive LegendItemWidgets.
+        entries: list of dicts {'label', 'colour', 'icon_style', 'graphs', 'hidable'}
+        """
+        theme = self._get_plot_theme()
+        legend_bar.set_theme(theme['bg_hex'], theme['fg_hex'])
+
+        def _sync_hidden(entry, visible):
+            if hidden_set is None:
+                return
+            lbl = entry['label']
+            if visible:
+                hidden_set.discard(lbl)
+            else:
+                hidden_set.add(lbl)
+
+        def _after_vis_change():
+            series_attr = {'opt': '_opt_plot_series', 'spr': '_spr_plot_series', 'pulse': '_pulse_plot_series'}.get(plot_key)
+            if series_attr:
+                self._update_plot_adaptive_sampling(plot, getattr(self, series_attr, []))
+            if plot_key == 'pulse':
+                self._update_pulse_overlays()
+            if self._get_y_scale_mode(plot_key) != "Manual":
+                self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key=plot_key)
+            else:
+                plot.replot()
+
+        def _on_click(pill):
+            entry = pill._entry_ref
+            if not entry.get('hidable', True):
+                return
+            new_vis = not pill.active
+            for g in entry['graphs']:
+                self._set_graph_visible(g, new_vis)
+            pill.set_active(new_vis)
+            _sync_hidden(entry, new_vis)
+            _after_vis_change()
+
+        def _on_dblclick(pill):
+            pills_ref = legend_bar._items
+            hidable_pills = [pw for pw in pills_ref if pw._entry_ref.get('hidable', True)]
+            others_visible = any(pw.active for pw in hidable_pills if pw is not pill)
+            restore_all = not others_visible
+            for pw in pills_ref:
+                ent = pw._entry_ref
+                if not ent.get('hidable', True):
+                    vis = True
+                elif restore_all:
+                    vis = True
+                else:
+                    vis = (pw is pill)
+                for g in ent['graphs']:
+                    self._set_graph_visible(g, vis)
+                pw.set_active(vis)
+                _sync_hidden(ent, vis)
+            _after_vis_change()
+
+        def _restore_all():
+            for pw in legend_bar._items:
+                ent = pw._entry_ref
+                for g in ent['graphs']:
+                    self._set_graph_visible(g, True)
+                pw.set_active(True)
+                _sync_hidden(ent, True)
+            _after_vis_change()
+
+        new_sig = [(e['label'], e.get('icon_style', 'line'), e.get('hidable', True)) for e in entries]
+        old_items = getattr(legend_bar, '_items', [])
+        old_sig = [
+            (pw.label_text, pw.icon_w.icon_style, pw.hidable)
+            for pw in old_items
+        ] if len(old_items) == len(entries) else None
+
+        if old_sig == new_sig and len(old_items) > 0:
+            for pw, ent in zip(old_items, entries):
+                pw._entry_ref = ent
+                pw.on_click = _on_click
+                pw.on_dblclick = _on_dblclick
+                new_col = QColor(ent['colour'])
+                if pw.icon_w.colour != new_col:
+                    pw.icon_w.colour = new_col
+                    pw.icon_w.update()
+                pw.set_theme(theme['fg_hex'])
+                initial_vis = any(self._is_graph_visible(g) for g in ent['graphs']) if ent['graphs'] else True
+                if pw.active != initial_vis:
+                    pw.set_active(initial_vis)
+            legend_bar._on_restore_all = _restore_all
+            return
+
+        pills = []
+        for ent in entries:
+            pw = LegendItemWidget(
+                ent['label'], ent['colour'],
+                icon_style=ent.get('icon_style', 'line'),
+                hidable=ent.get('hidable', True),
+                on_click=_on_click,
+                on_dblclick=_on_dblclick,
+                parent=legend_bar,
+            )
+            pw._entry_ref = ent
+            pw.set_theme(theme['fg_hex'])
+            initial_vis = any(self._is_graph_visible(g) for g in ent['graphs']) if ent['graphs'] else True
+            pw.set_active(initial_vis)
+            pills.append(pw)
+
+        legend_bar.set_items(pills, on_restore_all=_restore_all)
+
+    def _wire_legend_bar(self, legend_bar, entries, plot, plot_key, chk_rescale=None, hidden_set=None):
+        """
+        Populate or update in-place a WrappingLegendBar with interactive LegendItemWidgets.
+        entries: list of dicts {'label', 'colour', 'icon_style', 'graphs', 'hidable'}
+        """
+        theme = self._get_plot_theme()
+        legend_bar.set_theme(theme['bg_hex'], theme['fg_hex'])
+
+        def _sync_hidden(entry, visible):
+            if hidden_set is None:
+                return
+            lbl = entry['label']
+            if visible:
+                hidden_set.discard(lbl)
+            else:
+                hidden_set.add(lbl)
+
+        def _after_vis_change():
+            series_attr = {'opt': '_opt_plot_series', 'spr': '_spr_plot_series', 'pulse': '_pulse_plot_series'}.get(plot_key)
+            if series_attr:
+                self._update_plot_adaptive_sampling(plot, getattr(self, series_attr, []))
+            if chk_rescale and self._get(chk_rescale, 'isChecked'):
+                self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key=plot_key)
+            else:
+                plot.replot()
+
+        def _on_click(pill):
+            entry = pill._entry_ref
+            if not entry.get('hidable', True):
+                return
+            new_vis = not pill.active
+            for g in entry['graphs']:
+                self._set_graph_visible(g, new_vis)
+            pill.set_active(new_vis)
+            _sync_hidden(entry, new_vis)
+            _after_vis_change()
+
+        def _on_dblclick(pill):
+            pills_ref = legend_bar._items
+            hidable_pills = [pw for pw in pills_ref if pw._entry_ref.get('hidable', True)]
+            others_visible = any(pw.active for pw in hidable_pills if pw is not pill)
+            restore_all = not others_visible
+            for pw in pills_ref:
+                ent = pw._entry_ref
+                if not ent.get('hidable', True):
+                    vis = True
+                elif restore_all:
+                    vis = True
+                else:
+                    vis = (pw is pill)
+                for g in ent['graphs']:
+                    self._set_graph_visible(g, vis)
+                pw.set_active(vis)
+                _sync_hidden(ent, vis)
+            _after_vis_change()
+
+        def _restore_all():
+            for pw in legend_bar._items:
+                ent = pw._entry_ref
+                for g in ent['graphs']:
+                    self._set_graph_visible(g, True)
+                pw.set_active(True)
+                _sync_hidden(ent, True)
+            _after_vis_change()
+
+        new_sig = [(e['label'], e.get('icon_style', 'line'), e.get('hidable', True)) for e in entries]
+        old_items = getattr(legend_bar, '_items', [])
+        old_sig = [
+            (pw.label_text, pw.icon_w.icon_style, pw.hidable)
+            for pw in old_items
+        ] if len(old_items) == len(entries) else None
+
+        if old_sig == new_sig and len(old_items) > 0:
+            for pw, ent in zip(old_items, entries):
+                pw._entry_ref = ent
+                pw.on_click = _on_click
+                pw.on_dblclick = _on_dblclick
+                new_col = QColor(ent['colour'])
+                if pw.icon_w.colour != new_col:
+                    pw.icon_w.colour = new_col
+                    pw.icon_w.update()
+                pw.set_theme(theme['fg_hex'])
+                initial_vis = any(self._is_graph_visible(g) for g in ent['graphs']) if ent['graphs'] else True
+                if pw.active != initial_vis:
+                    pw.set_active(initial_vis)
+            legend_bar._on_restore_all = _restore_all
+            return
+
+        pills = []
+        for ent in entries:
+            pw = LegendItemWidget(
+                ent['label'], ent['colour'],
+                icon_style=ent.get('icon_style', 'line'),
+                hidable=ent.get('hidable', True),
+                on_click=_on_click,
+                on_dblclick=_on_dblclick,
+                parent=legend_bar,
+            )
+            pw._entry_ref = ent
+            pw.set_theme(theme['fg_hex'])
+            initial_vis = any(self._is_graph_visible(g) for g in ent['graphs']) if ent['graphs'] else True
+            pw.set_active(initial_vis)
+            pills.append(pw)
+
+        legend_bar.set_items(pills, on_restore_all=_restore_all)
 
     def rescale_to_visible(self, rescale_x=False, rescale_y=False, ax=None, canvas=None):
         if ax is None:
