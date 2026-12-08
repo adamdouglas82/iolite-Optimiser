@@ -7343,6 +7343,140 @@ class ioliteOptimiser(QWidget):
                 except Exception:
                     pass
 
+    def _apply_pulse_overlay_style(self, mode=None):
+        overlays = getattr(self, '_pulse_overlay_graphs', None)
+        if not overlays:
+            return
+        if mode is None:
+            mode = self._get(getattr(self, 'cmb_pulse_overlay', None), 'currentText') or "Off"
+        state = getattr(self, '_pulse_overlay_state', None)
+        if state is None:
+            self._pulse_overlay_state = {}
+            state = self._pulse_overlay_state
+        empty_arr = np.array([], dtype=float)
+        for g_ov, _t_starts, _t_ends, _box_avgs, col_hex in overlays:
+            ov_col = QColor(col_hex)
+            ov_fill = QColor(ov_col.red(), ov_col.green(), ov_col.blue(), 95)
+            if mode == "Area Fill":
+                self._style_qcp_graph(g_ov, ov_col, lw=1.5)
+                try:
+                    g_ov.brush = QBrush(ov_fill)
+                except Exception:
+                    pass
+            elif mode == "Dwell Boxes":
+                self._style_qcp_graph(g_ov, ov_col, lw=2.0)
+                try:
+                    g_ov.brush = QBrush(ov_fill)
+                except Exception:
+                    pass
+            elif mode == "Curve Highlight":
+                self._style_qcp_graph(g_ov, ov_col, lw=3.0)
+                try:
+                    g_ov.brush = QBrush()
+                except Exception:
+                    pass
+            else:
+                try:
+                    g_ov.brush = QBrush()
+                except Exception:
+                    pass
+                g_ov.setData(empty_arr, empty_arr)
+                state[id(g_ov)] = None
+
+    def _on_pulse_overlay_changed(self, *_args):
+        self._apply_pulse_overlay_style()
+        self._update_pulse_overlays()
+        self._replot_queued(getattr(self, 'pulse_plot', None))
+
+    def _update_pulse_overlays(self):
+        plot = getattr(self, 'pulse_plot', None)
+        overlays = getattr(self, '_pulse_overlay_graphs', None)
+        theo_xy = getattr(self, '_pulse_theo_xy', None)
+        if plot is None or not overlays or not theo_xy:
+            return
+        mode = self._get(getattr(self, 'cmb_pulse_overlay', None), 'currentText') or "Off"
+        if mode == "Off":
+            return
+        t_theo, y_theo = theo_xy
+        if len(t_theo) < 2:
+            return
+        xr = self._get_qcp_range(plot.bottom())
+        x_lo, x_hi = xr if xr is not None else (float(t_theo[0]), float(t_theo[-1]))
+
+        state = getattr(self, '_pulse_overlay_state', None)
+        if state is None:
+            self._pulse_overlay_state = {}
+            state = self._pulse_overlay_state
+        empty_arr = np.array([], dtype=float)
+        max_vis_windows = 15
+
+        for g_ov, t_starts, t_ends, box_avgs, _col_hex in overlays:
+            if not self._is_graph_visible(g_ov):
+                continue
+            if len(t_starts) == 0:
+                if state.get(id(g_ov), 'unset') is not None:
+                    g_ov.setData(empty_arr, empty_arr)
+                    state[id(g_ov)] = None
+                continue
+            i0 = int(np.searchsorted(t_ends, x_lo, side='left'))
+            i1 = int(np.searchsorted(t_starts, x_hi, side='right'))
+            n_vis = i1 - i0
+            if n_vis <= 0 or n_vis > max_vis_windows:
+                if state.get(id(g_ov), 'unset') is not None:
+                    g_ov.setData(empty_arr, empty_arr)
+                    state[id(g_ov)] = None
+                continue
+
+            cache_key = (mode, i0, i1)
+            if state.get(id(g_ov)) == cache_key:
+                continue
+
+            ts_vis = t_starts[i0:i1]
+            te_vis = t_ends[i0:i1]
+            next_ts = np.empty(n_vis, dtype=float)
+            if n_vis > 1:
+                next_ts[:-1] = ts_vis[1:]
+            next_ts[-1] = t_starts[i1] if i1 < len(t_starts) else (te_vis[-1] + 1e-6)
+            gaps = next_ts - te_vis
+            t_gaps = np.where(gaps > 0.0, te_vis + 0.5 * gaps, te_vis + 1e-9)
+
+            if mode == "Dwell Boxes":
+                xs = np.empty(n_vis * 3, dtype=float)
+                ys = np.empty(n_vis * 3, dtype=float)
+                xs[0::3] = ts_vis
+                xs[1::3] = te_vis
+                xs[2::3] = t_gaps
+                ys[0::3] = box_avgs[i0:i1]
+                ys[1::3] = box_avgs[i0:i1]
+                ys[2::3] = np.nan
+                g_ov.setData(xs, ys)
+            else:
+                j0s = np.searchsorted(t_theo, ts_vis, side='right')
+                j1s = np.searchsorted(t_theo, te_vis, side='left')
+                counts = np.maximum(0, j1s - j0s)
+                y_starts = np.interp(ts_vis, t_theo, y_theo)
+                y_ends = np.interp(te_vis, t_theo, y_theo)
+                total_len = int(np.sum(counts)) + 3 * n_vis
+                xs = np.empty(total_len, dtype=float)
+                ys = np.empty(total_len, dtype=float)
+                pos = 0
+                for k in range(n_vis):
+                    m = int(counts[k])
+                    xs[pos] = ts_vis[k]
+                    ys[pos] = y_starts[k]
+                    if m > 0:
+                        j0 = int(j0s[k])
+                        j1 = int(j1s[k])
+                        xs[pos + 1:pos + 1 + m] = t_theo[j0:j1]
+                        ys[pos + 1:pos + 1 + m] = y_theo[j0:j1]
+                    xs[pos + 1 + m] = te_vis[k]
+                    ys[pos + 1 + m] = y_ends[k]
+                    xs[pos + 2 + m] = t_gaps[k]
+                    ys[pos + 2 + m] = np.nan
+                    pos += m + 3
+                g_ov.setData(xs, ys)
+            state[id(g_ov)] = cache_key
+
     def _wire_legend_bar(self, legend_bar, entries, plot, plot_key, chk_rescale=None, hidden_set=None):
         """
         Populate or update in-place a WrappingLegendBar with interactive LegendItemWidgets.
@@ -7364,6 +7498,8 @@ class ioliteOptimiser(QWidget):
             series_attr = {'opt': '_opt_plot_series', 'spr': '_spr_plot_series', 'pulse': '_pulse_plot_series'}.get(plot_key)
             if series_attr:
                 self._update_plot_adaptive_sampling(plot, getattr(self, series_attr, []))
+            if plot_key == 'pulse':
+                self._update_pulse_overlays()
             if self._get_y_scale_mode(plot_key) != "Manual":
                 self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key=plot_key)
             else:
@@ -7468,6 +7604,7 @@ class ioliteOptimiser(QWidget):
             elif plot_key == 'pulse':
                 self._update_plot_adaptive_sampling(getattr(self, 'pulse_plot', None), getattr(self, '_pulse_plot_series', []))
                 self._update_pulse_markers()
+                self._update_pulse_overlays()
                 if self._get_y_scale_mode('pulse') == "Fit View":
                     self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='pulse', replot=False)
                 self._replot_queued(getattr(self, 'pulse_plot', None))
@@ -9533,6 +9670,10 @@ class ioliteOptimiser(QWidget):
         self.chk_show_bg.setChecked(True)
         self.chk_show_bg.toggled.connect(lambda: self.update_pulse_plot(preserve_zoom=False))
 
+        self.cmb_pulse_overlay = QComboBox()
+        self.cmb_pulse_overlay.addItems(["Off", "Area Fill", "Dwell Boxes", "Curve Highlight"])
+        self.cmb_pulse_overlay.currentTextChanged.connect(self._on_pulse_overlay_changed)
+
         h_ctrl.addWidget(QLabel("Theme:"))
         h_ctrl.addWidget(self.combo_theme_pulse)
         h_ctrl.addWidget(self.chk_norm_pulse)
@@ -9541,6 +9682,9 @@ class ioliteOptimiser(QWidget):
         h_ctrl.addWidget(lbl_ys_pulse)
         h_ctrl.addWidget(self.cmb_y_scale_pulse)
         h_ctrl.addWidget(self.chk_show_bg)
+        h_ctrl.addSpacing(8)
+        h_ctrl.addWidget(QLabel("Overlay:"))
+        h_ctrl.addWidget(self.cmb_pulse_overlay)
         h_ctrl.addStretch()
         
         right_layout.addLayout(h_ctrl)
@@ -9891,6 +10035,9 @@ class ioliteOptimiser(QWidget):
                 self.pulse_plot.clearItems()
                 self._pulse_plot_series = []
                 self._pulse_marker_graphs = []
+                self._pulse_overlay_graphs = []
+                self._pulse_overlay_state = {}
+                self._pulse_theo_xy = None
 
                 norm = bool(self._get(self.chk_norm_pulse, 'isChecked'))
                 show_bg = bool(self._get(self.chk_show_bg, 'isChecked'))
@@ -9938,6 +10085,9 @@ class ioliteOptimiser(QWidget):
                 else:
                     theo_scale_factor = global_max_meas / own_theo_max
                 y_theo = y_theo * theo_scale_factor
+                self._pulse_theo_xy = (t_theo, y_theo)
+
+                overlay_mode = self._get(getattr(self, 'cmb_pulse_overlay', None), 'currentText') or "Off"
 
                 y_label = "Normalised Intensity (Signal Overlay)" if not show_bg else ("Normalised Intensity" if norm else "Intensity")
                 self._style_qcp_plot(
@@ -9971,6 +10121,21 @@ class ioliteOptimiser(QWidget):
                     ch_vis = (iso not in self.pulse_hidden_channels)
                     ch_graphs = []
 
+                    if len(t_meas) > 0 and 'Dwell' in meas_df.columns:
+                        dwells_arr = np.asarray(meas_df['Dwell'].values, dtype=float)
+                        t_starts_ov = t_meas - dwells_arr
+                        raw_avgs_ov = np.asarray(meas_df['RawAvg'].values, dtype=float) if 'RawAvg' in meas_df.columns else np.zeros_like(t_meas)
+                        box_avgs_ov = raw_avgs_ov * theo_scale_factor
+
+                        g_ov = self.pulse_plot.addGraph()
+                        try:
+                            g_ov.adaptiveSampling = True
+                        except Exception:
+                            pass
+                        self._set_graph_visible(g_ov, ch_vis)
+                        self._pulse_plot_series.append((g_ov, None, None, True))
+                        self._pulse_overlay_graphs.append((g_ov, t_starts_ov, t_meas, box_avgs_ov, col_hex))
+                        ch_graphs.append(g_ov)
 
                     if not show_bg:
                         mask_meas = (t_meas >= t_min_crop) & (t_meas <= t_max_crop)
@@ -10051,6 +10216,8 @@ class ioliteOptimiser(QWidget):
 
                 self._update_plot_adaptive_sampling(self.pulse_plot, self._pulse_plot_series)
                 self._update_pulse_markers()
+                self._apply_pulse_overlay_style(overlay_mode)
+                self._update_pulse_overlays()
                 self.pulse_plot.replot()
             finally:
                 if pulse_cont is not None:
