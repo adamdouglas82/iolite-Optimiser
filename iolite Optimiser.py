@@ -10284,11 +10284,15 @@ class ioliteOptimiser(QWidget):
                 if not hasattr(self, 'pulse_hidden_channels'):
                     self.pulse_hidden_channels = set()
 
-                colors = [
-                    "#4ea8de" if theme['is_dark'] else "#1f77b4",
-                    "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
-                    "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
-                ]
+                opt_palette = self._get_theme_safe_palette(is_opt=True)
+                opt_colour_map = {}
+                if getattr(self, 'opt_df', None) is not None:
+                    opt_cols = [
+                        c for c in self.opt_df.select_dtypes(include=[np.number]).columns
+                        if c != 'Time'
+                    ]
+                    for i, c_name in enumerate(opt_cols):
+                        opt_colour_map[c_name] = opt_palette[i % len(opt_palette)]
 
                 # 1. Extract Theoretical (Using first available, as they are identical)
                 first_iso = next(iter(self.pulse_results))
@@ -10405,7 +10409,7 @@ class ioliteOptimiser(QWidget):
                 for idx, (iso, (_, meas_df)) in enumerate(self.pulse_results.items()):
                     t_meas = np.asarray(meas_df['Time'].values, dtype=float)
                     y_meas = np.asarray(meas_df['Intensity'].values, dtype=float)
-                    col_hex = colors[idx % len(colors)]
+                    col_hex = opt_colour_map.get(iso, opt_palette[idx % len(opt_palette)])
                     ch_vis = (iso not in self.pulse_hidden_channels)
                     ch_graphs = []
                     if is_ripple and self._pulse_ripple_ref_times is None and len(t_meas) > 0:
