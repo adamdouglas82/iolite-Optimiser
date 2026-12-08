@@ -7349,6 +7349,7 @@ class ioliteOptimiser(QWidget):
         marker_entries = getattr(self, '_pulse_marker_graphs', None)
         if plot is None or not marker_entries:
             return
+        overlay_mode = self._get(getattr(self, 'cmb_pulse_overlay', None), 'currentText') or "Off"
         xr = self._get_qcp_range(plot.bottom())
         for entry in marker_entries:
             g, x_arr, col, cur_state = entry
@@ -7363,7 +7364,7 @@ class ioliteOptimiser(QWidget):
                         n_vis = max(0, i1 - i0)
                 except Exception:
                     n_vis = len(x_arr)
-            show_mkr = (n_vis <= 250)
+            show_mkr = (15 < n_vis <= 250) if overlay_mode != "Off" else (n_vis <= 250)
             if show_mkr != cur_state:
                 entry[3] = show_mkr
                 try:
@@ -7416,6 +7417,7 @@ class ioliteOptimiser(QWidget):
 
     def _on_pulse_overlay_changed(self, *_args):
         self._apply_pulse_overlay_style()
+        self._update_pulse_markers()
         self._update_pulse_overlays()
         self._replot_queued(getattr(self, 'pulse_plot', None))
 
@@ -9882,6 +9884,7 @@ class ioliteOptimiser(QWidget):
 
         self.cmb_pulse_overlay = QComboBox()
         self.cmb_pulse_overlay.addItems(["Off", "Area Fill", "Dwell Boxes", "Curve Highlight"])
+        self.cmb_pulse_overlay.setCurrentText("Area Fill")
         self.cmb_pulse_overlay.currentTextChanged.connect(self._on_pulse_overlay_changed)
 
         h_ctrl.addWidget(QLabel("Theme:"))
