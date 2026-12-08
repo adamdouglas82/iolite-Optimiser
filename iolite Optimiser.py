@@ -7144,6 +7144,10 @@ class ioliteOptimiser(QWidget):
             plot.setContextMenuSettingsVisible(False)
         except Exception:
             pass
+        try:
+            plot.setContextMenuPolicy(Qt.NoContextMenu)
+        except Exception:
+            pass
         plot.setLegendVisible(False)
         plot.setBackground(theme['bg_col'])
         plot.setInteraction("iRangeDrag", True)
