@@ -2941,21 +2941,32 @@ class ioliteOptimiser(QWidget):
         try:
             plt.style.use(style)
             theme = self._get_plot_theme()
-            self._set_container_bg(getattr(self, 'opt_plot_container', None), theme['bg_hex'])
-            for fig_attr, canvas_attr, update_func in [
-                ('spr_figure', 'spr_canvas', self.run_spr_analysis),
-                ('pulse_figure', 'pulse_canvas', self.update_pulse_plot)
-            ]:
-                if hasattr(self, fig_attr):
-                    fig = getattr(self, fig_attr)
-                    fig.patch.set_facecolor(plt.rcParams['figure.facecolor'])
-                    if fig.axes:
-                        for ax in fig.axes:
-                            ax.set_facecolor(plt.rcParams['axes.facecolor'])
-                        if update_func:
-                            update_func()
-                    elif hasattr(self, canvas_attr):
-                        getattr(self, canvas_attr).draw()
+            for cont_attr in ('opt_plot_container', 'spr_plot_container'):
+                self._set_container_bg(getattr(self, cont_attr, None), theme['bg_hex'])
+            self._set_comp_title_style(getattr(self, 'lbl_spr_comp_title', None), theme)
+
+            if hasattr(self, 'spr_plot') and self.spr_df is not None:
+                self.run_spr_analysis(rescale=False)
+            elif hasattr(self, 'spr_plot'):
+                self._style_qcp_plot(
+                    self.spr_plot, "Time (s)", "Intensity", theme,
+                    show_y_grid=False,
+                    allow_y_pan_zoom=bool(self._get(getattr(self, 'chk_y_zoom_spr', None), 'isChecked'))
+                )
+                self.spr_plot.replot()
+                if hasattr(self, 'spr_comp_plot'):
+                    self._style_qcp_plot(self.spr_comp_plot, "Rel. Time (ms)", "", theme, show_y_grid=True)
+                    self.spr_comp_plot.replot()
+
+            if hasattr(self, 'pulse_figure'):
+                fig = self.pulse_figure
+                fig.patch.set_facecolor(plt.rcParams['figure.facecolor'])
+                if fig.axes:
+                    for ax in fig.axes:
+                        ax.set_facecolor(plt.rcParams['axes.facecolor'])
+                    self.update_pulse_plot()
+                elif hasattr(self, 'pulse_canvas'):
+                    self.pulse_canvas.draw()
 
             self.persistent_settings['theme'] = text
             self.save_settings()
@@ -3678,15 +3689,61 @@ class ioliteOptimiser(QWidget):
         right_layout.addLayout(h_ctrl_spr1)
         right_layout.addLayout(h_ctrl_spr2)
 
-        self.spr_figure = Figure(figsize=(5, 4), dpi=96, constrained_layout=False)
-        self.spr_canvas = FigureCanvas(self.spr_figure)
-        self.spr_canvas.mpl_connect('resize_event', self._on_plot_resize)
-        self.spr_canvas.mpl_connect('scroll_event', self.on_zoom)
-        self.spr_canvas.mpl_connect('button_press_event', self.on_press)
-        self.spr_canvas.mpl_connect('button_release_event', self.on_release)
-        self.spr_canvas.mpl_connect('motion_notify_event', self.on_drag)
-        self.spr_canvas.mpl_connect('pick_event', self.on_pick)
-        right_layout.addWidget(self.spr_canvas, 1)
+        self.spr_plot_container = QWidget()
+        spr_split_hbox = QHBoxLayout(self.spr_plot_container)
+        spr_split_hbox.setContentsMargins(0, 0, 0, 0)
+        spr_split_hbox.setSpacing(4)
+
+        spr_left_box = QWidget(self.spr_plot_container)
+        spr_left_vbox = QVBoxLayout(spr_left_box)
+        spr_left_vbox.setContentsMargins(0, 0, 0, 0)
+        spr_left_vbox.setSpacing(0)
+        self.spr_legend_bar = WrappingLegendBar(spr_left_box)
+        self.spr_plot = IolitePlot()
+        self.spr_plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        spr_left_vbox.addWidget(self.spr_legend_bar)
+        spr_left_vbox.addWidget(self.spr_plot, 1)
+
+        spr_right_box = QWidget(self.spr_plot_container)
+        spr_right_vbox = QVBoxLayout(spr_right_box)
+        spr_right_vbox.setContentsMargins(0, 0, 0, 0)
+        spr_right_vbox.setSpacing(0)
+        self.lbl_spr_comp_title = QLabel("Composite Peak", spr_right_box)
+        self.lbl_spr_comp_title.setAlignment(Qt.AlignCenter)
+        self.spr_comp_plot = IolitePlot()
+        self.spr_comp_plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        spr_right_vbox.addWidget(self.lbl_spr_comp_title)
+        spr_right_vbox.addWidget(self.spr_comp_plot, 1)
+
+        spr_split_hbox.addWidget(spr_left_box, 8)
+        spr_split_hbox.addWidget(spr_right_box, 2)
+
+        init_theme = self._get_plot_theme()
+        self.spr_plot_container.setStyleSheet(f"background-color: {init_theme['bg_hex']};")
+        self.lbl_spr_comp_title.setStyleSheet(
+            f"color: {init_theme['fg_hex']}; font-size: 9pt; font-weight: bold; "
+            f"padding: 4px 0px 2px 0px; background: {init_theme['bg_hex']};"
+        )
+        self._style_qcp_plot(
+            self.spr_plot, "Time (s)", "Intensity", init_theme,
+            show_y_grid=False,
+            allow_y_pan_zoom=self.persistent_settings.get('spr_y_zoom', False)
+        )
+        self._style_qcp_plot(self.spr_comp_plot, "Rel. Time (ms)", "", init_theme, show_y_grid=True)
+        self.spr_comp_plot.setInteraction("iRangeDrag", False)
+        self.spr_comp_plot.setInteraction("iRangeZoom", False)
+
+        self.spr_plot.mousePress.connect(self._on_spr_mouse_press)
+        self.spr_plot.mouseMove.connect(self._on_spr_mouse_move)
+        self.spr_plot.mouseRelease.connect(self._on_spr_mouse_release)
+        self.spr_plot.mouseDoubleClick.connect(self._on_spr_mouse_dblclick)
+
+        try:
+            self.spr_plot.bottom().rangeChanged.connect(lambda *_: self._on_plot_x_range_changed('spr'))
+        except Exception:
+            pass
+
+        right_layout.addWidget(self.spr_plot_container, 1)
 
         self.lbl_spr_table_title = QLabel("SPR Peaks Detected - 0 | SPR Peaks Excluded - 0")
         self.lbl_spr_table_title.setStyleSheet("font-weight: bold; font-size: 10pt; padding: 0px; margin: 0px;")
@@ -3741,10 +3798,9 @@ class ioliteOptimiser(QWidget):
         
         # Capture current limits if we don't want to rescale
         old_xlim, old_ylim = None, None
-        if rescale is False and hasattr(self, 'spr_figure') and self.spr_figure.axes:
-            old_ax = self.spr_figure.axes[0]
-            old_xlim = old_ax.get_xlim()
-            old_ylim = old_ax.get_ylim()
+        if rescale is False and hasattr(self, 'spr_plot') and self.spr_plot is not None:
+            old_xlim = self._get_qcp_range(self.spr_plot.bottom())
+            old_ylim = self._get_qcp_range(self.spr_plot.left())
             
         # Auto-detect background if enabled
         if self._get(getattr(self, 'chk_spr_auto_bg', None), 'isChecked'):
@@ -3986,208 +4042,196 @@ class ioliteOptimiser(QWidget):
             self.spr_table.setItem(i, 6, _it(f"{s_mx}{p_mx}"))
 
         
-        # Plot
-        self.spr_figure.clear()
-        
-        # Explicitly set figure facecolor from current rcParams
-        self.spr_figure.patch.set_facecolor(plt.rcParams['figure.facecolor'])
-        
-        # Determine layout (80:20 split if composite enabled)
-        show_composite = True # Always show composite peak (User Request)
-        fg_col = plt.rcParams['axes.labelcolor']
-        
-        if show_composite:
-            gs = self.spr_figure.add_gridspec(1, 2, width_ratios=[8, 2], wspace=0.02)
-            ax = self.spr_figure.add_subplot(gs[0, 0])
-            self.spr_ax_comp = self.spr_figure.add_subplot(gs[0, 1])
-        else:
-            ax = self.spr_figure.add_subplot(111)
-            self.spr_ax_comp = None
-        
-        # Theme-Aware Mega-Palette (Purple Index 8 Start) - Not persistent for SPR
-        safe_palette = self._get_theme_safe_palette(is_opt=False)
-        ax.set_prop_cycle(cycler(color=safe_palette))
-        ax.set_facecolor(plt.rcParams['axes.facecolor'])
+        # Plot (IolitePlotPyInterface 8:2 Dual Panel)
+        if not hasattr(self, 'spr_plot') or self.spr_plot is None:
+            return
 
-        # Get theme-aware foreground color
-        fg_col = plt.rcParams['axes.labelcolor']
+        spr_cont = getattr(self, 'spr_plot_container', None)
+        if spr_cont is not None:
+            spr_cont.setUpdatesEnabled(False)
+        try:
+            theme = self._get_plot_theme()
+            self._set_container_bg(spr_cont, theme['bg_hex'])
+            self._set_comp_title_style(getattr(self, 'lbl_spr_comp_title', None), theme)
 
-        # --- BACKGROUND SUBTRACTION FOR PLOT ---
-        y_plot = self.spr_df[iso].values.copy()
-        if bg_sub:
-            bg_mask = (t_zeroed >= bg_start_s) & (t_zeroed <= bg_end_s)
-            if bg_mask.any():
-                bg_mean = np.mean(y_plot[bg_mask])
-                y_plot = np.clip(y_plot - bg_mean, 0, None)
-            
-            if hasattr(self, 'cached_is_dark'):
-                is_dark = self.cached_is_dark
-            else:
-                is_dark = plt.rcParams['axes.facecolor'] not in ['white', '#ffffff', 'w']
-            bg_col = '#808080' if is_dark else '#9e9e9e' # Slate/Medium Grey (more visible)
-            v_alpha = 0.35 if is_dark else 0.25
+            self.spr_plot.clearPlottables()
+            self.spr_plot.clearItems()
+            self.spr_comp_plot.clearPlottables()
+            self.spr_comp_plot.clearItems()
+            self._spr_plot_series = []
+            self._spr_peak_hit_targets = []
+            self._spr_stats_ann = None
+            self._spr_cutoff_graph = None
+            self._spr_bg_graphs = None
+            self._spr_ext_left_graph = None
+            self._spr_ext_right_graph = None
 
-            self.spr_bg_span = ax.axvspan(bg_start_s, bg_end_s, color=bg_col, alpha=v_alpha, lw=0)
-        else:
-            self.spr_bg_span = None
-
-        # Plot individual channel (Always seconds X) with tightly-spaced micro-dotted 2.5% lead-in and tail extensions
-        line, = ax.plot(t_zeroed, y_plot, color=safe_palette[0], lw=1.5, alpha=0.9, label=iso)
-        self._spr_ext_lines = []
-        self._spr_default_xlim = None
-        if len(t_zeroed) > 1:
-            t_span = float(t_zeroed[-1] - t_zeroed[0]) or 1.0
-            self._spr_full_x_span = t_span * 1.05
-            x_pad = t_span * 0.025
-            t0_d, t1_d = float(t_zeroed[0]), float(t_zeroed[-1])
-            self._spr_data_bounds = (t0_d, t1_d)
-            self._spr_default_xlim = (t0_d - x_pad, t1_d + x_pad)
-            base_y = float(np.nanpercentile(y_plot, 10)) if len(y_plot) > 0 else 0.0
-            ext_l, = ax.plot([t0_d - x_pad, t0_d], [base_y, float(y_plot[0])],
-                             color=safe_palette[0], lw=1.5, linestyle=(0, (1.5, 0.45)), alpha=0.85, label='_nolegend_')
-            ext_r, = ax.plot([t1_d, t1_d + x_pad], [float(y_plot[-1]), base_y],
-                             color=safe_palette[0], lw=1.5, linestyle=(0, (1.5, 0.45)), alpha=0.85, label='_nolegend_')
-            ext_l._exclude_from_rescale = True
-            ext_r._exclude_from_rescale = True
-            self._spr_ext_lines = [ext_l, ext_r]
-
-            def _update_spr_ext_dash(target_ax):
+            unit = getattr(self, 'cached_unit_label', "Counts")
+            self._style_qcp_plot(
+                self.spr_plot, "Time (s)", f"Intensity ({unit})", theme,
+                show_y_grid=False,
+                allow_y_pan_zoom=bool(self._get(getattr(self, 'chk_y_zoom_spr', None), 'isChecked'))
+            )
+            self._style_qcp_plot(self.spr_comp_plot, "Rel. Time (ms)", "", theme, show_y_grid=True)
+            self.spr_comp_plot.setInteraction("iRangeDrag", False)
+            self.spr_comp_plot.setInteraction("iRangeZoom", False)
+            comp_ly = self.spr_comp_plot.left()
+            for attr, val in [("tickLabels", False), ("ticks", False), ("subTicks", False)]:
                 try:
-                    xl = target_ax.get_xlim()
-                    cur_span = abs(xl[1] - xl[0]) or 1.0
-                    full_span = getattr(self, '_spr_full_x_span', cur_span) or 1.0
-                    zoom_factor = max(1.0, full_span / cur_span)
-                    gap = min(3.5, 0.45 * (zoom_factor ** 0.55))
-                    dash = min(2.0, 1.5 / (zoom_factor ** 0.15))
-                    el_list = getattr(self, '_spr_ext_lines', [])
-                    if len(el_list) == 2 and hasattr(self, '_spr_data_bounds'):
-                        d0, d1 = self._spr_data_bounds
-                        left_edge = min(xl[0], d0)
-                        right_edge = max(xl[1], d1)
-                        el_list[0].set_xdata([left_edge, d0])
-                        el_list[1].set_xdata([d1, right_edge])
-                    for el in el_list:
-                        el.set_linestyle((0, (dash, gap)))
+                    setattr(comp_ly, attr, val)
                 except Exception:
                     pass
 
-            ax.callbacks.connect('xlim_changed', _update_spr_ext_dash)
+            safe_palette = self._get_theme_safe_palette(is_opt=False)
+            sig_col_hex = safe_palette[0]
+            c_fw10_hex = "#e377c2"
+            c_fw01_hex = "#17becf"
 
-        # --- PEAK CUTOFF THRESHOLD LINE & FLOATING TEXT ---
-        import matplotlib.transforms as mtransforms
-        y_Transform = mtransforms.blended_transform_factory(ax.transAxes, ax.transData)
-        self.spr_cutoff_line = ax.axhline(
-            y=prominence, color=fg_col, linestyle='--', linewidth=1.2, alpha=0.75, zorder=4
-        )
-        self.spr_cutoff_line._exclude_from_rescale = True
+            # --- BACKGROUND SUBTRACTION & IN-PLACE SHADED REGION ---
+            y_plot = np.asarray(self.spr_df[iso].values.copy(), dtype=float)
+            if bg_sub:
+                bg_mask = (t_zeroed >= bg_start_s) & (t_zeroed <= bg_end_s)
+                if bg_mask.any():
+                    bg_mean = np.mean(y_plot[bg_mask])
+                    y_plot = np.clip(y_plot - bg_mean, 0, None)
+                self._spr_bg_graphs = self._create_vspan_graphs(self.spr_plot, bg_start_s, bg_end_s, theme['bg_shade'])
+                for g_bg in self._spr_bg_graphs:
+                    self._spr_plot_series.append((g_bg, None, None, True))
 
-        s_prom, p_prom = _si(prominence)
-        prom_str = f"{prominence:.0f}" if prominence < 1000 else f"{s_prom}{p_prom}".strip()
-        self.spr_cutoff_text = ax.annotate(
-            f"Peak Cutoff: {prom_str}",
-            xy=(0.01, prominence), xycoords=y_Transform,
-            xytext=(0, 4), textcoords="offset points",
-            color=fg_col, fontsize=8, fontweight='bold',
-            va='bottom', ha='left', clip_on=True, zorder=5
-        )
-        
-        # Peak Index Labels (Always seconds X)
-        self.spr_peak_label_map = {}
-        max_y = self.spr_raw_results_df['Max Intensity'].max() if not self.spr_raw_results_df.empty else 1.0
-        y_offset = max_y * 0.02
-        
-        for i, row in self.spr_raw_results_df.iterrows():
-             p_idx = int(row['Peak Index'])
-             is_excluded = p_idx in excluded
-             alpha = 0.3 if is_excluded else 1.0
-             t = ax.text((row['Peak Time (s)']-t0), row['Max Intensity'] + y_offset, str(p_idx), 
-                     color=fg_col, ha='center', va='bottom', fontsize=8, fontweight='bold', 
-                     clip_on=True, alpha=alpha, picker=5)
-             self.spr_peak_label_map[t] = p_idx
-        
-        # Draw Peak Lines
-        lines_10 = []
-        lines_1 = []
+            # Plot individual channel (Always seconds X) with dotted 2.5% lead-in and tail extensions
+            t_arr = np.asarray(t_zeroed, dtype=float)
+            g_main = self.spr_plot.addGraph()
+            g_main.setName(iso)
+            g_main.setData(t_arr, y_plot)
+            self._style_qcp_graph(g_main, sig_col_hex, lw=1.5)
+            self._spr_plot_series.append((g_main, t_arr, y_plot, False))
 
-        # VECTORIZED MARKER PLOTTING
-        # Collect coordinates for vectorized plotting
-        xs_10, ys_10 = [], []
-        xs_1, ys_1 = [], []
-        
-        for i, row in self.spr_raw_results_df.iterrows():
-            p_idx = int(row['Peak Index'])
-            is_excluded = p_idx in excluded
-            
-            # FW0.1M (10%) Points (Always seconds X for plot alignment)
-            h10, = ax.plot([(row['l01']-t0), (row['r01']-t0)], [row['h01'], row['h01']], 
-                           linestyle='None', marker='s', markersize=5, alpha=0.3 if is_excluded else 0.9, 
-                           color='C6', picker=5, label="FW 0.1M (10 %)" if i == 0 else "")
-            lines_10.append(h10)
-            self.spr_peak_label_map[h10] = p_idx
-            
-            # FW0.01M (1%) Points (Always seconds X for plot alignment)
-            h1, = ax.plot([(row['l001']-t0), (row['r001']-t0)], [row['h001'], row['h001']], 
-                          linestyle='None', marker='d', markersize=5, alpha=0.3 if is_excluded else 0.9, 
-                          color='C9', picker=5, label="FW 0.01M (1 %)" if i == 0 else "")
-            lines_1.append(h1)
-            self.spr_peak_label_map[h1] = p_idx
-            
-        # Composite Peak Plotting
-        self._spr_comp_t_ms = None
-        self._spr_comp_y = None
-        self._spr_comp_line = None
-        self._spr_comp_ext_left = None
-        self._spr_comp_ext_right = None
-        if show_composite and self.spr_ax_comp:
+            self._spr_default_xlim = None
+            if len(t_arr) > 1:
+                t_span = float(t_arr[-1] - t_arr[0]) or 1.0
+                x_pad = t_span * 0.025
+                t0_d, t1_d = float(t_arr[0]), float(t_arr[-1])
+                self._spr_data_bounds = (t0_d, t1_d)
+                self._spr_default_xlim = (t0_d - x_pad, t1_d + x_pad)
+                base_y = float(np.nanpercentile(y_plot, 10)) if len(y_plot) > 0 else 0.0
+                self._spr_ext_ys = (float(y_plot[0]), float(y_plot[-1]), base_y)
+
+                ext_col = QColor(sig_col_hex)
+                ext_col.setAlpha(215)
+                el_l = self.spr_plot.addGraph()
+                el_l.setData(np.array([t0_d - x_pad, t0_d]), np.array([base_y, float(y_plot[0])]))
+                self._style_qcp_graph(el_l, ext_col, lw=1.5, pen_style=Qt.DotLine)
+                el_r = self.spr_plot.addGraph()
+                el_r.setData(np.array([t1_d, t1_d + x_pad]), np.array([float(y_plot[-1]), base_y]))
+                self._style_qcp_graph(el_r, ext_col, lw=1.5, pen_style=Qt.DotLine)
+                self._spr_ext_left_graph = el_l
+                self._spr_ext_right_graph = el_r
+                self._spr_plot_series.append((el_l, None, None, True))
+                self._spr_plot_series.append((el_r, None, None, True))
+
+            # --- PEAK CUTOFF THRESHOLD LINE ---
+            cut_col = QColor(theme['fg_col'])
+            cut_col.setAlpha(190)
+            g_cut = self.spr_plot.addGraph()
+            g_cut.setData(np.array([-1e6, 1e6]), np.array([float(prominence), float(prominence)]))
+            self._style_qcp_graph(g_cut, cut_col, lw=1.2, pen_style=Qt.DashLine)
+            self._spr_cutoff_graph = g_cut
+            self._spr_plot_series.append((g_cut, None, None, True))
+
+            # Peak hit targets & vectorized scatter coordinates (split included vs excluded for alpha)
+            max_y = float(self.spr_raw_results_df['Max Intensity'].max()) if not self.spr_raw_results_df.empty else 1.0
+            y_offset = max_y * 0.02
+
+            xs10_inc, ys10_inc, xs10_exc, ys10_exc = [], [], [], []
+            xs01_inc, ys01_inc, xs01_exc, ys01_exc = [], [], [], []
+
+            for _, row in self.spr_raw_results_df.iterrows():
+                p_idx = int(row['Peak Index'])
+                is_excluded = p_idx in excluded
+                tp = float(row['Peak Time (s)'] - t0)
+                lbl_y = float(row['Max Intensity'] + y_offset)
+                l10, r10, h10 = float(row['l01'] - t0), float(row['r01'] - t0), float(row['h01'])
+                l01, r01, h01 = float(row['l001'] - t0), float(row['r001'] - t0), float(row['h001'])
+
+                self._spr_peak_hit_targets.append((p_idx, tp, lbl_y, is_excluded, l10, r10, h10, l01, r01, h01))
+                if is_excluded:
+                    xs10_exc.extend([l10, r10]); ys10_exc.extend([h10, h10])
+                    xs01_exc.extend([l01, r01]); ys01_exc.extend([h01, h01])
+                else:
+                    xs10_inc.extend([l10, r10]); ys10_inc.extend([h10, h10])
+                    xs01_inc.extend([l01, r01]); ys01_inc.extend([h01, h01])
+
+            graphs_10 = []
+            if xs10_inc:
+                g10_i = self.spr_plot.addGraph()
+                g10_i.setData(np.array(xs10_inc, dtype=float), np.array(ys10_inc, dtype=float))
+                self._style_qcp_graph(g10_i, c_fw10_hex, lw=1, line_style="lsNone", scatter_shape="ssSquare", scatter_size=6)
+                graphs_10.append(g10_i)
+                self._spr_plot_series.append((g10_i, np.array(xs10_inc, dtype=float), np.array(ys10_inc, dtype=float), False))
+            if xs10_exc:
+                c10_dim = QColor(c_fw10_hex); c10_dim.setAlpha(80)
+                g10_e = self.spr_plot.addGraph()
+                g10_e.setData(np.array(xs10_exc, dtype=float), np.array(ys10_exc, dtype=float))
+                self._style_qcp_graph(g10_e, c10_dim, lw=1, line_style="lsNone", scatter_shape="ssSquare", scatter_size=6)
+                graphs_10.append(g10_e)
+                self._spr_plot_series.append((g10_e, np.array(xs10_exc, dtype=float), np.array(ys10_exc, dtype=float), False))
+
+            graphs_01 = []
+            if xs01_inc:
+                g01_i = self.spr_plot.addGraph()
+                g01_i.setData(np.array(xs01_inc, dtype=float), np.array(ys01_inc, dtype=float))
+                self._style_qcp_graph(g01_i, c_fw01_hex, lw=1, line_style="lsNone", scatter_shape="ssDiamond", scatter_size=6)
+                graphs_01.append(g01_i)
+                self._spr_plot_series.append((g01_i, np.array(xs01_inc, dtype=float), np.array(ys01_inc, dtype=float), False))
+            if xs01_exc:
+                c01_dim = QColor(c_fw01_hex); c01_dim.setAlpha(80)
+                g01_e = self.spr_plot.addGraph()
+                g01_e.setData(np.array(xs01_exc, dtype=float), np.array(ys01_exc, dtype=float))
+                self._style_qcp_graph(g01_e, c01_dim, lw=1, line_style="lsNone", scatter_shape="ssDiamond", scatter_size=6)
+                graphs_01.append(g01_e)
+                self._spr_plot_series.append((g01_e, np.array(xs01_exc, dtype=float), np.array(ys01_exc, dtype=float), False))
+
+            # --- COMPOSITE PEAK PLOTTING ---
+            self._spr_comp_t_ms = None
+            self._spr_comp_y = None
+            self._spr_comp_line = None
+            self._spr_comp_ext_left = None
+            self._spr_comp_ext_right = None
             comp_df = Logic.generate_composite_peak(self.spr_df, iso, filtered_df, bg_sub=bg_sub, bg_start_s=bg_start_s, bg_end_s=bg_end_s)
             if comp_df is not None:
-                # Use the anchor color (Index 0 of safe_palette)
-                # Switch to ms for X-axis readability (User Request)
-                self._spr_comp_t_ms = comp_df['Relative Time (s)'].values * 1000.0
-                self._spr_comp_y = comp_df['Normalised Intensity'].values
-                self._spr_comp_line, = self.spr_ax_comp.plot(self._spr_comp_t_ms, self._spr_comp_y, color=safe_palette[0], lw=2)
-                self._spr_comp_ext_left, = self.spr_ax_comp.plot([], [], color=safe_palette[0], lw=2, linestyle=(0, (1.5, 0.45)), alpha=0.85)
-                self._spr_comp_ext_right, = self.spr_ax_comp.plot([], [], color=safe_palette[0], lw=2, linestyle=(0, (1.5, 0.45)), alpha=0.85)
-                self._spr_comp_ext_left._exclude_from_rescale = True
-                self._spr_comp_ext_right._exclude_from_rescale = True
-                self.spr_ax_comp.set_xlabel("Rel. Time (ms)", fontsize='medium', color=fg_col)
-                # Stable composite title anchored to axis top
-                self.spr_ax_comp.set_title("Composite Peak", fontsize='medium', color=fg_col, y=1.0, pad=10)
-                self.spr_ax_comp.set_ylim(-0.10, 1.10) # Matches 10% bottom/top margin of main plot so y=0 aligns
-                self.spr_ax_comp.set_yticklabels([])    # Hide Y numbers
-                self.spr_ax_comp.set_yticks([])         # Hide Y ticks
-                self.spr_ax_comp.margins(x=0)         # Snap X axis to data
-                self.spr_ax_comp.set_facecolor(plt.rcParams['axes.facecolor'])
-                self.spr_ax_comp.tick_params(colors=fg_col)
-                for spine in self.spr_ax_comp.spines.values():
-                    spine.set_edgecolor(fg_col)
-                self.spr_ax_comp.grid(True, alpha=0.2, color=fg_col)
-                
-                # Draw FW Markers for Composite
+                self._spr_comp_t_ms = np.asarray(comp_df['Relative Time (s)'].values * 1000.0, dtype=float)
+                self._spr_comp_y = np.asarray(comp_df['Normalised Intensity'].values, dtype=float)
+
+                gc_main = self.spr_comp_plot.addGraph()
+                gc_main.setData(self._spr_comp_t_ms, self._spr_comp_y)
+                self._style_qcp_graph(gc_main, sig_col_hex, lw=2.0)
+                self._spr_comp_line = gc_main
+
+                ext_c_col = QColor(sig_col_hex); ext_c_col.setAlpha(215)
+                gc_ext_l = self.spr_comp_plot.addGraph()
+                gc_ext_l.setData(np.array([]), np.array([]))
+                self._style_qcp_graph(gc_ext_l, ext_c_col, lw=2.0, pen_style=Qt.DotLine)
+                gc_ext_r = self.spr_comp_plot.addGraph()
+                gc_ext_r.setData(np.array([]), np.array([]))
+                self._style_qcp_graph(gc_ext_r, ext_c_col, lw=2.0, pen_style=Qt.DotLine)
+                self._spr_comp_ext_left = gc_ext_l
+                self._spr_comp_ext_right = gc_ext_r
+
                 comp_t = comp_df['Relative Time (s)'].values
                 comp_y = comp_df['Normalised Intensity'].values
                 comp_y_raw = comp_df['Mean Intensity'].values if 'Mean Intensity' in comp_df.columns else comp_y
-                
-                comp_widths = {0.1: 0.0, 0.01: 0.0} # Store for stats box
+
+                comp_widths = {0.1: 0.0, 0.01: 0.0}
                 comp_areas = {0.1: 0.0, 0.01: 0.0}
-                
-                for lvl, mkr, col in [(0.1, 's', 'C6'), (0.01, 'd', 'C9')]:
+
+                for lvl, mkr, col in [(0.1, 'ssSquare', c_fw10_hex), (0.01, 'ssDiamond', c_fw01_hex)]:
                     above = np.where(comp_y >= lvl)[0]
                     if len(above) >= 2:
                         idx_l, idx_r = above[0], above[-1]
-                        # Linear interpolation for left
-                        if idx_l > 0:
-                            t_l = np.interp(lvl, [comp_y[idx_l-1], comp_y[idx_l]], [comp_t[idx_l-1], comp_t[idx_l]])
-                        else: t_l = comp_t[idx_l]
-                        # Linear interpolation for right
-                        if idx_r < len(comp_y) - 1:
-                            t_r = np.interp(lvl, [comp_y[idx_r+1], comp_y[idx_r]], [comp_t[idx_r+1], comp_t[idx_r]])
-                        else: t_r = comp_t[idx_r]
-                        
-                        # Store width
+                        t_l = np.interp(lvl, [comp_y[idx_l - 1], comp_y[idx_l]], [comp_t[idx_l - 1], comp_t[idx_l]]) if idx_l > 0 else comp_t[idx_l]
+                        t_r = np.interp(lvl, [comp_y[idx_r + 1], comp_y[idx_r]], [comp_t[idx_r + 1], comp_t[idx_r]]) if idx_r < len(comp_y) - 1 else comp_t[idx_r]
                         comp_widths[lvl] = t_r - t_l
-                        
-                        # Calculate Composite Peak Area matching analyse_washout_peaks
+
                         idx_start = max(0, idx_l - 1)
                         idx_end = min(len(comp_t), idx_r + 1)
                         if idx_end > idx_start:
@@ -4195,176 +4239,102 @@ class ioliteOptimiser(QWidget):
                                 comp_areas[lvl] = float(trapz(comp_y_raw[idx_start:idx_end], x=comp_t[idx_start:idx_end]))
                             else:
                                 comp_areas[lvl] = float(np.sum(comp_y_raw[idx_start:idx_end]))
-                        
-                        # Plot in ms
-                        self.spr_ax_comp.plot([t_l * 1000.0, t_r * 1000.0], [lvl, lvl], linestyle='None', marker=mkr, markersize=5, color=col, alpha=0.8)
 
-                # Summary Stats Box (Inlaid Legend)
-                # Create persistent legend reference (Always create, control visibility)
-                
+                        gcm = self.spr_comp_plot.addGraph()
+                        gcm.setData(np.array([t_l * 1000.0, t_r * 1000.0]), np.array([lvl, lvl]))
+                        self._style_qcp_graph(gcm, col, lw=1, line_style="lsNone", scatter_shape=mkr, scatter_size=6)
+
                 f10 = filtered_df['FW0.1M (s)']
                 f1 = filtered_df['FW0.01M (s)']
-                
-                # Use calculated composite widths
                 val_10 = comp_widths.get(0.1, 0.0)
                 val_1 = comp_widths.get(0.01, 0.0)
-                
-                # Helper for adaptive rounding (Same as Avg/Max logic)
+
                 def _adap_round_comp(v_ms):
                     if v_ms >= 100: return round(v_ms, 0)
                     if v_ms >= 10:  return round(v_ms, 1)
                     return round(v_ms, 2)
-                
-                # Store for Apply Buttons using exact same logic as Avg/Max (Always MS)
+
                 self._last_spr_fw10_comp_ms = _adap_round_comp(val_10 * 1000.0)
                 self._last_spr_fw1_comp_ms = _adap_round_comp(val_1 * 1000.0)
-                
-                # Update Labels in Results Panel (Bold Number, Normal Unit)
+
                 if hasattr(self, 'lbl_spr_fw_comp10'):
-                    self.lbl_spr_fw_comp10.setText(f"<b>{_adap(val_10*mult)}</b> {unit_label}")
+                    self.lbl_spr_fw_comp10.setText(f"<b>{_adap(val_10 * mult)}</b> {unit_label}")
                 if hasattr(self, 'lbl_spr_fw_comp1'):
-                    self.lbl_spr_fw_comp1.setText(f"<b>{_adap(val_1*mult)}</b> {unit_label}")
-                
+                    self.lbl_spr_fw_comp1.setText(f"<b>{_adap(val_1 * mult)}</b> {unit_label}")
+
                 s_c10, p_c10 = _si(comp_areas.get(0.1, 0.0))
                 s_c1, p_c1 = _si(comp_areas.get(0.01, 0.0))
                 comp_int = float(np.max(comp_y_raw)) if len(comp_y_raw) > 0 else 0.0
                 s_cint, p_cint = _si(comp_int)
                 int_unit_str = "CPS" if is_cps else "cts"
-                label_10 = (
-                    f"FW0.1M (10%)\n"
-                    f"Comp: {_adap(val_10*mult)} {unit_label}\n"
-                    f"Max:  {_adap(f10.max()*mult)} {unit_label}\n"
-                    f"Area: {s_c10}{p_c10.rstrip()} cts\n"
-                    f"Int:  {s_cint}{p_cint.rstrip()} {int_unit_str}"
+
+                stats_html = (
+                    f"<div style='color:{theme['fg_hex']}; font-size:8pt; padding:4px;'>"
+                    f"<span style='color:{c_fw10_hex};'>&#9632;</span> <b>FW0.1M (10%)</b><br/>"
+                    f"Comp: {_adap(val_10 * mult)} {unit_label}<br/>"
+                    f"Max: {_adap(f10.max() * mult)} {unit_label}<br/>"
+                    f"Area: {s_c10}{p_c10.rstrip()} cts<br/>"
+                    f"Int: {s_cint}{p_cint.rstrip()} {int_unit_str}<br/><br/>"
+                    f"<span style='color:{c_fw01_hex};'>&#9670;</span> <b>FW0.01M (1%)</b><br/>"
+                    f"Comp: {_adap(val_1 * mult)} {unit_label}<br/>"
+                    f"Max: {_adap(f1.max() * mult)} {unit_label}<br/>"
+                    f"Area: {s_c1}{p_c1.rstrip()} cts<br/>"
+                    f"Int: {s_cint}{p_cint.rstrip()} {int_unit_str}"
+                    f"</div>"
                 )
-                label_1 = (
-                    f"FW0.01M (1%)\n"
-                    f"Comp: {_adap(val_1*mult)} {unit_label}\n"
-                    f"Max:  {_adap(f1.max()*mult)} {unit_label}\n"
-                    f"Area: {s_c1}{p_c1.rstrip()} cts\n"
-                    f"Int:  {s_cint}{p_cint.rstrip()} {int_unit_str}"
-                )
-                
-                h10 = Line2D([0], [0], linestyle='None', marker='s', markersize=4, color='C6', label=label_10)
-                h1 = Line2D([0], [0], linestyle='None', marker='d', markersize=4, color='C9', label=label_1)
-                
-                self.spr_stats_legend = self.spr_ax_comp.legend(
-                    handles=[h10, h1], loc='upper right',
-                    fontsize=8.0, handletextpad=0.35, labelspacing=0.65,
-                    borderpad=0.35, borderaxespad=0.35, handlelength=1.0,
-                    frameon=True, facecolor=plt.rcParams['axes.facecolor'],
-                    edgecolor=fg_col
-                )
-                self.spr_stats_legend.get_frame().set_alpha(0.6)
-                for text in self.spr_stats_legend.get_texts():
-                    text.set_color(fg_col)
-                    
-                # Set initial visibility based on checkbox
-                self.spr_stats_legend.set_visible(not self.chk_hide_stats.isChecked())
+                stats_ann = self.spr_comp_plot.annotate(stats_html, 0.98, 0.02, "ptAxisRectRatio", Qt.AlignRight | Qt.AlignTop)
+                if stats_ann is not None:
+                    try: stats_ann.pen = QPen(theme['fg_col'], 1)
+                    except Exception: pass
+                    try: stats_ann.brush = QBrush(theme['leg_bg'])
+                    except Exception: pass
+                    stats_visible = not bool(self._get(self.chk_hide_stats, 'isChecked'))
+                    try: stats_ann.setVisible(stats_visible)
+                    except Exception:
+                        try: stats_ann.visible = stats_visible
+                        except Exception: pass
+                self._spr_stats_ann = stats_ann
 
-        # Legend Frame Logic
-        self.spr_legend_frame = None
-        
-        # Create Proxy Handles for Legend
-        # (Must use proxies so legend doesn't inherit 'excluded' alpha from 1st point)
-        legend_handles = [line]
-        if lines_10:
-             legend_handles.append(Line2D([0], [0], linestyle='None', marker='s', markersize=5, color='C6', alpha=0.9, label="FW 0.1M (10 %)"))
-        if lines_1:
-             legend_handles.append(Line2D([0], [0], linestyle='None', marker='d', markersize=5, color='C9', alpha=0.9, label="FW 0.01M (1 %)"))
+            # --- SEAMLESS WRAPPING LEGEND BAR ---
+            spr_legend_entries = [
+                {'label': iso, 'colour': sig_col_hex, 'icon_style': 'line', 'graphs': [g_main], 'hidable': False}
+            ]
+            if graphs_10:
+                spr_legend_entries.append({
+                    'label': "FW 0.1M (10 %)", 'colour': c_fw10_hex,
+                    'icon_style': 'square', 'graphs': graphs_10, 'hidable': True
+                })
+            if graphs_01:
+                spr_legend_entries.append({
+                    'label': "FW 0.01M (1 %)", 'colour': c_fw01_hex,
+                    'icon_style': 'diamond', 'graphs': graphs_01, 'hidable': True
+                })
+            self._wire_legend_bar(
+                self.spr_legend_bar, spr_legend_entries, self.spr_plot, 'spr',
+                getattr(self, 'chk_rescale_spr', None)
+            )
 
-        # Snap top margin to legend height exactly
-        self.last_spr_rows = 1
-        self._on_plot_resize(type('obj', (object,), {'canvas': self.spr_canvas}))
-        
-        ax.set_xlabel("Time (s)", fontsize='medium', color=fg_col)
-        
-        # Anchored Y-Axis Label (Fixed 0.3 inches from left edge)
-        import matplotlib.transforms as mtransforms
-        unit = getattr(self, 'cached_unit_label', "Counts")
-        ax.set_ylabel(f"Intensity ({unit})", fontsize='medium', color=fg_col)
-        # Use 0.3 inches to be safe from bezel
-        w_in = self.spr_figure.get_size_inches()[0]
-        ax.yaxis.set_label_coords(0.3/w_in, 0.5, 
-                                  transform=mtransforms.blended_transform_factory(self.spr_figure.transFigure, ax.transAxes))
-        
-        # Connect dynamic margin update on zoom/pan
-        ax.callbacks.connect('ylim_changed', lambda event: self._update_smart_margins(self.spr_canvas))
-        
-        # Engineering Notation (k, M, G)
-        # Matches main Optimiser plot style
-        ax.yaxis.set_major_formatter(EngFormatter(sep=" "))
-        ax.yaxis.get_offset_text().set_color(fg_col)
-        ax.grid(False, which='both')
-        
-        # Replace title with legend at top
-        # Absolute top-anchored legend with fixed padding
-        leg = ax.legend(handles=legend_handles, loc='lower center', bbox_to_anchor=(0.5, 1.0), 
-                        borderaxespad=0.5, ncol=3, frameon=True, fontsize='medium', 
-                        handlelength=1.5, handletextpad=0.7, columnspacing=1.5)
-        leg.get_frame().set_alpha(0.0) # Transparent frame
-        leg.get_frame().set_picker(5)
-        self.spr_legend_frame = leg.get_frame()
-        
-        self.spr_map_legend_to_line = {}
-        # Backward-compatible access to legend handles (legend_handles in Matplotlib >= 3.7)
-        leg_handles = getattr(leg, 'legend_handles', getattr(leg, 'legendHandles', []))
-        for legline, legtext in zip(leg_handles, leg.get_texts()):
-            txt = legtext.get_text()
-            legline.set_alpha(1.0) # Ensure fully visible initially
-            legline.set_picker(5)
-            legtext.set_picker(5)
-            
-            if txt == iso:
-                # Main channel: cannot be hidden
-                self.spr_map_legend_to_line[legline] = (line, False) # (Target, IsHidable)
-                self.spr_map_legend_to_line[legtext] = (line, False)
-            elif txt == "FW 0.1M (10 %)":
-                self.spr_map_legend_to_line[legline] = (lines_10, True)
-                self.spr_map_legend_to_line[legtext] = (lines_10, True)
-            elif txt == "FW 0.01M (1 %)":
-                self.spr_map_legend_to_line[legline] = (lines_1, True)
-                self.spr_map_legend_to_line[legtext] = (lines_1, True)
-        
-        # Apply theme to spines and ticks
-        ax.tick_params(colors=fg_col)
-        for spine in ax.spines.values():
-            spine.set_edgecolor(fg_col)
+            # --- APPLY RANGES & ITEMS ---
+            if rescale is False and old_xlim is not None and old_ylim is not None:
+                self._range_guard.add('spr')
+                try:
+                    self._set_qcp_range(self.spr_plot.bottom(), old_xlim[0], old_xlim[1])
+                    self._set_qcp_range(self.spr_plot.left(), old_ylim[0], old_ylim[1])
+                finally:
+                    self._range_guard.discard('spr')
+            else:
+                self.rescale_to_visible(rescale_x=True, rescale_y=True, plot_key='spr', replot=False)
 
-        # Consistent Grid
-        # ax.grid(True, alpha=0.2, color=fg_col) # REMOVED per user request
-        
-        # Ensure Composite Plot also has no grid
-        ax.grid(False, which='both')
-        if self.spr_ax_comp:
-            self.spr_ax_comp.minorticks_on()
-            self.spr_ax_comp.grid(True, which='both', alpha=0.2, color=fg_col)
+            self._update_spr_ext_dash()
+            self._rebuild_spr_items()
+            self._adjust_spr_comp_limits()
+            self._update_plot_adaptive_sampling(self.spr_plot, self._spr_plot_series)
 
-        # Snap X axis to the padded baseline endpoints
-        ax.margins(x=0)
-        
-        # Consistent layout management
-        # (Removed constrained layout pad setting to preserve fixed subplots_adjust)
-        
-        # Consistent with fixed subplots_adjust, we do not call execute_constrained_layout
-
-
-        if rescale is False and old_xlim is not None:
-            ax.set_xlim(old_xlim)
-            ax.set_ylim(old_ylim)
-        elif rescale is True or (rescale is None and self._get(self.chk_rescale_spr, 'isChecked')):
-            self.rescale_to_visible(ax=ax, canvas=None) # Defer draw
-
-        # ALWAYS Rescale Composite Y (Autosize to 0-1 data + margin)
-        # This fixes the issue where exclusion (rescale=False) left the composite plot unscaled
-        if show_composite and self.spr_ax_comp:
-             self.rescale_to_visible(ax=self.spr_ax_comp, rescale_y=True, canvas=None)
-
-        # Force margin update to ensure axis doesn't collapse (especially if rescale=False)
-        self._update_smart_margins(self.spr_canvas)
-        self._adjust_spr_comp_limits()
-
-        self.spr_canvas.draw()
+            self.spr_plot.replot()
+            self.spr_comp_plot.replot()
+        finally:
+            if spr_cont is not None:
+                spr_cont.setUpdatesEnabled(True)
 
     def _auto_detect_spr_prominence(self, iso=None):
         if self.spr_df is None:
@@ -4576,14 +4546,19 @@ class ioliteOptimiser(QWidget):
 
     def _on_stats_toggled(self, checked):
         # Toggle visibility without re-running analysis (Preserves Zoom)
-        if hasattr(self, 'spr_stats_legend') and self.spr_stats_legend:
-            self.spr_stats_legend.set_visible(not checked)
+        stats_ann = getattr(self, '_spr_stats_ann', None)
+        if stats_ann is not None:
+            vis = not bool(checked)
+            try:
+                stats_ann.setVisible(vis)
+            except Exception:
+                try:
+                    stats_ann.visible = vis
+                except Exception:
+                    pass
             self._adjust_spr_comp_limits()
-            # Efficient redraw if available
-            if hasattr(self.spr_canvas, 'draw_idle'):
-                self.spr_canvas.draw_idle()
-            else:
-                self.spr_canvas.draw()
+            if hasattr(self, 'spr_comp_plot') and self.spr_comp_plot is not None:
+                self.spr_comp_plot.replot()
 
     def _update_spr_time_suffixes(self, *args):
         unit_text = self._get(self.cmb_spr_unit, 'currentText')
@@ -7273,10 +7248,10 @@ class ioliteOptimiser(QWidget):
             self._adjust_spr_comp_limits()
 
     def _adjust_spr_comp_limits(self):
-        ax_comp = getattr(self, 'spr_ax_comp', None)
+        comp_plot = getattr(self, 'spr_comp_plot', None)
         t_ms = getattr(self, '_spr_comp_t_ms', None)
         y_norm = getattr(self, '_spr_comp_y', None)
-        if ax_comp is None or t_ms is None or y_norm is None or len(t_ms) < 2:
+        if comp_plot is None or t_ms is None or y_norm is None or len(t_ms) < 2:
             return
 
         t_data_min = float(t_ms[0])
@@ -7284,11 +7259,9 @@ class ioliteOptimiser(QWidget):
         if t_max_nat <= t_data_min:
             return
 
-        # Guarantee at least 12% of pulse width as lead-in before 0 ms (using dotted extension if beyond measured data)
         pulse_span_ms = max(10.0, t_max_nat)
         t_min = min(t_data_min, -0.12 * pulse_span_ms)
 
-        # Match the 10% bottom/top margin ratio of rescale_to_visible so y=0 aligns with the main SPR plot
         y_min_nat = -0.10
         y_max_nat = 1.10
 
@@ -7296,35 +7269,27 @@ class ioliteOptimiser(QWidget):
         ext_right = getattr(self, '_spr_comp_ext_right', None)
         if ext_left is not None:
             if t_min < t_data_min:
-                ext_left.set_data([t_min, t_data_min], [float(y_norm[0]), float(y_norm[0])])
+                ext_left.setData(np.array([t_min, t_data_min]), np.array([float(y_norm[0]), float(y_norm[0])]))
             else:
-                ext_left.set_data([], [])
+                ext_left.setData(np.array([]), np.array([]))
 
-        leg = getattr(self, 'spr_stats_legend', None)
-        if leg is None or not leg.get_visible():
+        stats_ann = getattr(self, '_spr_stats_ann', None)
+        stats_visible = False
+        if stats_ann is not None:
+            vis_attr = _qt_get(stats_ann, 'visible')
+            stats_visible = True if vis_attr is None else bool(vis_attr)
+
+        if not stats_visible:
             if ext_right is not None:
-                ext_right.set_data([], [])
-            ax_comp.set_xlim(t_min, t_max_nat)
-            ax_comp.set_ylim(y_min_nat, y_max_nat)
+                ext_right.setData(np.array([]), np.array([]))
+            self._set_qcp_range(comp_plot.bottom(), t_min, t_max_nat)
+            self._set_qcp_range(comp_plot.left(), y_min_nat, y_max_nat)
             return
 
-        try:
-            renderer = self.spr_canvas.get_renderer()
-            ax_bbox = ax_comp.get_window_extent(renderer)
-            box_obj = getattr(leg, '_legend_box', leg)
-            leg_bbox = box_obj.get_window_extent(renderer)
-            if ax_bbox.width <= 0 or ax_bbox.height <= 0:
-                if ext_right is not None:
-                    ext_right.set_data([], [])
-                ax_comp.set_xlim(t_min, t_max_nat)
-                ax_comp.set_ylim(y_min_nat, y_max_nat)
-                return
-
-            leg_w_frac = max(0.0, min(0.92, (leg_bbox.width + 6.0) / ax_bbox.width))
-            leg_h_frac = max(0.0, min(0.85, (leg_bbox.height + 6.0) / ax_bbox.height))
-        except Exception:
-            leg_w_frac = 0.70
-            leg_h_frac = 0.38
+        w_px = float(_qt_get(comp_plot, 'width') or 220)
+        h_px = float(_qt_get(comp_plot, 'height') or 280)
+        leg_w_frac = max(0.35, min(0.88, 145.0 / max(w_px, 160.0)))
+        leg_h_frac = max(0.28, min(0.68, 140.0 / max(h_px, 200.0)))
 
         y_bot_frac = max(0.15, 1.0 - leg_h_frac - 0.04)
         x_left_frac = 1.0 - leg_w_frac - 0.05
@@ -7343,7 +7308,6 @@ class ioliteOptimiser(QWidget):
         y_max_use = y_max_nat
         if np.any(under_leg_mask):
             y_peak_under_leg = float(np.max(y_norm[under_leg_mask]))
-            # Keep y_min_use proportional to y_max_use (-0.10 / 1.10) so y=0 stays at the exact same vertical fraction
             zero_frac = 0.10 / 1.20
             if y_bot_frac > zero_frac:
                 y_needed = y_peak_under_leg * (1.0 - zero_frac) / (y_bot_frac - zero_frac)
@@ -7352,18 +7316,14 @@ class ioliteOptimiser(QWidget):
 
         y_min_use = -y_max_use * (0.10 / 1.10)
 
-        # Extend the composite baseline line to t_max_use with a dotted segment so there is no blank gap on the right
         if ext_right is not None:
             if t_max_use > t_max_nat:
-                ext_right.set_data([t_max_nat, t_max_use], [float(y_norm[-1]), float(y_norm[-1])])
+                ext_right.setData(np.array([t_max_nat, t_max_use]), np.array([float(y_norm[-1]), float(y_norm[-1])]))
             else:
-                ext_right.set_data([], [])
+                ext_right.setData(np.array([]), np.array([]))
 
-        ax_comp.set_xlim(t_min, t_max_use)
-        ax_comp.set_ylim(y_min_use, y_max_use)
-        
-        # Force redraw if needed? No, subplots_adjust usually triggers draw if in event loop
-        # But update_geometry might be needed
+        self._set_qcp_range(comp_plot.bottom(), t_min, t_max_use)
+        self._set_qcp_range(comp_plot.left(), y_min_use, y_max_use)
 
     # --- QCUSTOMPLOT HELPERS & INTERACTION ---
     @staticmethod
@@ -7992,7 +7952,13 @@ class ioliteOptimiser(QWidget):
             return
         self._range_guard.add(plot_key)
         try:
-            if plot_key == 'opt':
+            if plot_key == 'spr':
+                self._update_spr_ext_dash()
+                self._update_plot_adaptive_sampling(getattr(self, 'spr_plot', None), getattr(self, '_spr_plot_series', []))
+                if self._get(getattr(self, 'chk_rescale_spr', None), 'isChecked'):
+                    self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='spr', replot=False)
+                self._replot_queued(getattr(self, 'spr_plot', None))
+            elif plot_key == 'opt':
                 self._update_plot_adaptive_sampling(getattr(self, 'opt_plot', None), getattr(self, '_opt_plot_series', []))
                 if self._get(getattr(self, 'chk_rescale', None), 'isChecked'):
                     self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='opt', replot=False)
@@ -8143,13 +8109,11 @@ class ioliteOptimiser(QWidget):
 
     def _on_spr_rescale_toggled(self, checked):
         if checked:
-            # Auto-Rescale ON -> Pan/Zoom OFF
             self._block_signals(self.chk_y_zoom_spr, True)
             self.chk_y_zoom_spr.setChecked(False)
             self._block_signals(self.chk_y_zoom_spr, False)
-            # Trigger Rescale
-            if hasattr(self, 'spr_figure') and self.spr_figure.axes:
-                self.rescale_to_visible(ax=self.spr_figure.axes[0], canvas=self.spr_canvas)
+            self._apply_qcp_pan_zoom_axes(getattr(self, 'spr_plot', None), False)
+            self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='spr')
         self.save_persistent_settings()
 
     def _on_opt_y_zoom_toggled(self, checked):
@@ -8162,10 +8126,10 @@ class ioliteOptimiser(QWidget):
 
     def _on_spr_y_zoom_toggled(self, checked):
         if checked:
-            # Pan/Zoom ON -> Auto-Rescale OFF
             self._block_signals(self.chk_rescale_spr, True)
             self.chk_rescale_spr.setChecked(False)
             self._block_signals(self.chk_rescale_spr, False)
+        self._apply_qcp_pan_zoom_axes(getattr(self, 'spr_plot', None), bool(checked))
         self.save_persistent_settings()
 
     def _on_pulse_rescale_toggled(self, checked):
@@ -8269,6 +8233,218 @@ class ioliteOptimiser(QWidget):
 
     def _on_opt_mouse_dblclick(self, ev):
         self.rescale_to_visible(rescale_x=True, rescale_y=True, plot_key='opt')
+
+
+    def _update_spr_ext_dash(self):
+        el_left = getattr(self, '_spr_ext_left_graph', None)
+        el_right = getattr(self, '_spr_ext_right_graph', None)
+        bounds = getattr(self, '_spr_data_bounds', None)
+        ys = getattr(self, '_spr_ext_ys', None)
+        if el_left is None or el_right is None or not bounds or not ys or not hasattr(self, 'spr_plot'):
+            return
+        xr = self._get_qcp_range(self.spr_plot.bottom())
+        if not xr:
+            return
+        d0, d1 = bounds
+        y0, y1, base_y = ys
+        left_edge = min(xr[0], d0)
+        right_edge = max(xr[1], d1)
+        el_left.setData(np.array([left_edge, d0], dtype=float), np.array([base_y, y0], dtype=float))
+        el_right.setData(np.array([d1, right_edge], dtype=float), np.array([y1, base_y], dtype=float))
+
+    def _rebuild_spr_items(self):
+        if not hasattr(self, 'spr_plot') or self.spr_plot is None:
+            return
+        self.spr_plot.clearItems()
+        theme = self._get_plot_theme()
+
+        # 1. Peak index annotations
+        for p_idx, tp, lbl_y, is_excl, *_ in getattr(self, '_spr_peak_hit_targets', []):
+            col_use = "#777777" if is_excl else theme['fg_hex']
+            lbl_html = f"<span style='color:{col_use}; font-size:8pt; font-weight:bold;'>{p_idx}</span>"
+            ann = self.spr_plot.annotate(lbl_html, float(tp), float(lbl_y), "ptPlotCoords", Qt.AlignCenter | Qt.AlignBottom)
+            if ann is not None:
+                try: ann.pen = QPen(Qt.NoPen)
+                except Exception: pass
+                try: ann.brush = QBrush(Qt.NoBrush)
+                except Exception: pass
+
+        # 3. Floating Peak Cutoff label pinned near left edge of visible X range
+        prom_val = self._get(getattr(self, 'spin_spr_prom', None), 'value')
+        if prom_val is not None:
+            xr = self._get_qcp_range(self.spr_plot.bottom())
+            x_pos = (xr[0] + 0.01 * (xr[1] - xr[0])) if xr else 0.0
+            if prom_val >= 1e9:
+                prom_str = f"{prom_val/1e9:.2f} G"
+            elif prom_val >= 1e6:
+                prom_str = f"{prom_val/1e6:.2f} M"
+            elif prom_val >= 1e3:
+                prom_str = f"{prom_val/1e3:.2f} k"
+            else:
+                prom_str = f"{prom_val:.0f}"
+            cut_html = f"<span style='color:{theme['fg_hex']}; font-size:8pt; font-weight:bold;'>Peak Cutoff: {prom_str}</span>"
+            cann = self.spr_plot.annotate(cut_html, float(x_pos), float(prom_val), "ptPlotCoords", Qt.AlignLeft | Qt.AlignBottom)
+            if cann is not None:
+                try: cann.pen = QPen(Qt.NoPen)
+                except Exception: pass
+                try: cann.brush = QBrush(Qt.NoBrush)
+                except Exception: pass
+
+    def _find_spr_hit(self, px, py):
+        if not hasattr(self, 'spr_plot') or self.spr_plot is None:
+            return None
+        bx = self.spr_plot.bottom()
+        ly = self.spr_plot.left()
+        x_data = bx.pixelToCoord(px)
+        y_data = ly.pixelToCoord(py)
+        x_tol = abs(bx.pixelToCoord(px + 8.0) - x_data)
+        y_tol = abs(ly.pixelToCoord(py + 8.0) - y_data)
+
+        best_hit = None
+        best_norm = 1.0
+
+        if self._get(getattr(self, 'chk_spr_bg_sub', None), 'isChecked'):
+            s_bg = self._get(getattr(self, 'spin_spr_bg_start', None), 'value')
+            e_bg = self._get(getattr(self, 'spin_spr_bg_end', None), 'value')
+            if s_bg is not None and e_bg is not None and x_tol > 0:
+                for edge_name, ex in (('spr_bg_start', s_bg), ('spr_bg_end', e_bg)):
+                    norm = abs(x_data - ex) / x_tol
+                    if norm <= 1.0 and norm < best_norm:
+                        best_norm = norm
+                        best_hit = edge_name
+
+        prom_val = self._get(getattr(self, 'spin_spr_prom', None), 'value')
+        if prom_val is not None and y_tol > 0:
+            norm = abs(y_data - prom_val) / y_tol
+            if norm <= 1.0 and norm < best_norm:
+                best_hit = 'spr_cutoff'
+
+        return best_hit
+
+    def _find_spr_peak_click(self, px, py):
+        targets = getattr(self, '_spr_peak_hit_targets', [])
+        if not targets or not hasattr(self, 'spr_plot'):
+            return None
+        bx = self.spr_plot.bottom()
+        ly = self.spr_plot.left()
+        xd = bx.pixelToCoord(px)
+        yd = ly.pixelToCoord(py)
+        x_tol = max(abs(bx.pixelToCoord(px + 12.0) - xd), 1e-12)
+        y_tol = max(abs(ly.pixelToCoord(py + 12.0) - yd), 1e-12)
+
+        best_idx = None
+        best_dist = 1.25
+        for p_idx, tp, lbl_y, _is_excl, l10, r10, h10, l01, r01, h01 in targets:
+            pts = [(tp, lbl_y), (l10, h10), (r10, h10), (l01, h01), (r01, h01)]
+            for tx, ty in pts:
+                d = math.hypot((xd - tx) / x_tol, (yd - ty) / y_tol)
+                if d < best_dist:
+                    best_dist = d
+                    best_idx = p_idx
+        return best_idx
+
+    def _on_spr_mouse_press(self, ev):
+        if _qt_get(ev, 'button') != Qt.LeftButton:
+            return
+        px, py = self._ev_xy(ev)
+        self._spr_press_pix = (px, py)
+        hit = self._find_spr_hit(px, py)
+        if hit:
+            self.dragged_edge = hit
+            self.spr_plot.setInteraction("iRangeDrag", False)
+            if hit == 'spr_cutoff':
+                if hasattr(self, 'chk_spr_auto_prom'):
+                    self._block_signals(self.chk_spr_auto_prom, True)
+                    self.chk_spr_auto_prom.setChecked(False)
+                    self._block_signals(self.chk_spr_auto_prom, False)
+                    self.spin_spr_prom.setEnabled(True)
+                curr_iso = self._get(self.cmb_spr_iso, 'currentText')
+                if curr_iso and hasattr(self, 'spr_channel_auto_prom'):
+                    self.spr_channel_auto_prom[curr_iso] = False
+            else:
+                if hasattr(self, 'chk_spr_auto_bg'):
+                    self._block_signals(self.chk_spr_auto_bg, True)
+                    self.chk_spr_auto_bg.setChecked(False)
+                    self._block_signals(self.chk_spr_auto_bg, False)
+                    try:
+                        self.spin_spr_bg_start.setEnabled(True)
+                        self.spin_spr_bg_end.setEnabled(True)
+                    except Exception:
+                        pass
+
+    def _on_spr_mouse_move(self, ev):
+        px, py = self._ev_xy(ev)
+        if self.dragged_edge and self.dragged_edge.startswith('spr_'):
+            if self.dragged_edge == 'spr_cutoff':
+                val = round(max(0.0, float(self.spr_plot.left().pixelToCoord(py))), 0)
+                self._block_signals(self.spin_spr_prom, True)
+                self.spin_spr_prom.setValue(val)
+                self._block_signals(self.spin_spr_prom, False)
+                curr_iso = self._get(self.cmb_spr_iso, 'currentText')
+                if curr_iso and hasattr(self, 'spr_channel_prominence'):
+                    self.spr_channel_prominence[curr_iso] = val
+                    self.spr_channel_auto_prom[curr_iso] = False
+                if getattr(self, '_spr_cutoff_graph', None) is not None:
+                    self._spr_cutoff_graph.setData(np.array([-1e6, 1e6]), np.array([val, val]))
+                self._replot_queued(self.spr_plot)
+            else:
+                val = max(0.0, float(self.spr_plot.bottom().pixelToCoord(px)))
+                sb = self.spin_spr_bg_start if self.dragged_edge == 'spr_bg_start' else self.spin_spr_bg_end
+                self._block_signals(sb, True)
+                sb.setValue(val)
+                self._block_signals(sb, False)
+                s_bg = self._get(self.spin_spr_bg_start, 'value')
+                e_bg = self._get(self.spin_spr_bg_end, 'value')
+                if s_bg is not None and e_bg is not None:
+                    self._update_vspan_graphs(getattr(self, '_spr_bg_graphs', None), s_bg, e_bg)
+                self._replot_queued(self.spr_plot)
+        else:
+            hit = self._find_spr_hit(px, py)
+            if hit == 'spr_cutoff':
+                self.spr_plot.setCursor(Qt.SizeVerCursor)
+            elif hit in ('spr_bg_start', 'spr_bg_end'):
+                self.spr_plot.setCursor(Qt.SizeHorCursor)
+            else:
+                self.spr_plot.setCursor(Qt.ArrowCursor)
+
+    def _on_spr_mouse_release(self, ev):
+        px, py = self._ev_xy(ev)
+        if self.dragged_edge and self.dragged_edge.startswith('spr_'):
+            edged = self.dragged_edge
+            self.dragged_edge = None
+            self.spr_plot.setInteraction("iRangeDrag", True)
+            self.spr_plot.setCursor(Qt.ArrowCursor)
+            if edged in ('spr_bg_start', 'spr_bg_end'):
+                s_bg = self._get(self.spin_spr_bg_start, 'value')
+                e_bg = self._get(self.spin_spr_bg_end, 'value')
+                if s_bg is not None and e_bg is not None and s_bg > e_bg:
+                    self._block_signals(self.spin_spr_bg_start, True)
+                    self._block_signals(self.spin_spr_bg_end, True)
+                    self.spin_spr_bg_start.setValue(e_bg)
+                    self.spin_spr_bg_end.setValue(s_bg)
+                    self._block_signals(self.spin_spr_bg_start, False)
+                    self._block_signals(self.spin_spr_bg_end, False)
+            self.run_spr_analysis(rescale=False, force_refresh=True)
+            return
+
+        press_pix = getattr(self, '_spr_press_pix', None)
+        self._spr_press_pix = None
+        if press_pix is not None and _qt_get(ev, 'button') == Qt.LeftButton:
+            if math.hypot(px - press_pix[0], py - press_pix[1]) <= 4.0:
+                p_idx = self._find_spr_peak_click(px, py)
+                if p_idx is not None:
+                    iso = self._get(self.cmb_spr_iso, 'currentText')
+                    if iso:
+                        self.spr_excluded_peaks.setdefault(iso, set())
+                        if p_idx in self.spr_excluded_peaks[iso]:
+                            self.spr_excluded_peaks[iso].remove(p_idx)
+                        else:
+                            self.spr_excluded_peaks[iso].add(p_idx)
+                        self.run_spr_analysis(rescale=False)
+
+    def _on_spr_mouse_dblclick(self, ev):
+        self._spr_press_pix = None
+        self.rescale_to_visible(rescale_x=True, rescale_y=True, plot_key='spr')
 
 
     def on_zoom(self, event):
