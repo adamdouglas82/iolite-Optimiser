@@ -3706,7 +3706,10 @@ class ioliteOptimiser(QWidget):
         self.spr_plot.mouseMove.connect(self._on_spr_mouse_move)
         self.spr_plot.mouseRelease.connect(self._on_spr_mouse_release)
         self.spr_plot.mouseDoubleClick.connect(self._on_spr_mouse_dblclick)
-
+        try:
+            self.spr_plot.mouseWheel.connect(lambda ev: self._on_plot_mouse_wheel('spr', ev))
+        except Exception:
+            pass
         try:
             self.spr_plot.bottom().rangeChanged.connect(lambda *_: self._on_plot_x_range_changed('spr'))
         except Exception:
@@ -5530,7 +5533,10 @@ class ioliteOptimiser(QWidget):
         self.opt_plot.mouseMove.connect(self._on_opt_mouse_move)
         self.opt_plot.mouseRelease.connect(self._on_opt_mouse_release)
         self.opt_plot.mouseDoubleClick.connect(self._on_opt_mouse_dblclick)
-
+        try:
+            self.opt_plot.mouseWheel.connect(lambda ev: self._on_plot_mouse_wheel('opt', ev))
+        except Exception:
+            pass
         try:
             self.opt_plot.bottom().rangeChanged.connect(lambda *_: self._on_plot_x_range_changed('opt'))
         except Exception:
@@ -7072,11 +7078,13 @@ class ioliteOptimiser(QWidget):
     # --- QCUSTOMPLOT HELPERS & INTERACTION ---
     @staticmethod
     def _ev_xy(ev):
-        try:
-            pos = ev.pos()
-            return float(_qt_get(pos, 'x')), float(_qt_get(pos, 'y'))
-        except Exception:
-            return float(_qt_get(ev, 'x') or 0.0), float(_qt_get(ev, 'y') or 0.0)
+        for attr in ('position', 'pos'):
+            try:
+                p = getattr(ev, attr)()
+                return float(_qt_get(p, 'x')), float(_qt_get(p, 'y'))
+            except Exception:
+                pass
+        return float(_qt_get(ev, 'x') or 0.0), float(_qt_get(ev, 'y') or 0.0)
 
     @staticmethod
     def _get_qcp_range(axis):
@@ -7610,6 +7618,60 @@ class ioliteOptimiser(QWidget):
                 self._replot_queued(getattr(self, 'pulse_plot', None))
         finally:
             self._range_guard.discard(plot_key)
+
+    def _on_plot_mouse_wheel(self, plot_key, ev):
+        if plot_key == 'spr':
+            plot = getattr(self, 'spr_plot', None)
+            chk_y_zoom = getattr(self, 'chk_y_zoom_spr', None)
+        elif plot_key == 'pulse':
+            plot = getattr(self, 'pulse_plot', None)
+            chk_y_zoom = getattr(self, 'chk_y_zoom_pulse', None)
+        else:
+            plot = getattr(self, 'opt_plot', None)
+            chk_y_zoom = getattr(self, 'chk_y_zoom', None)
+
+        if plot is None or ev is None:
+            return
+
+        px, py = self._ev_xy(ev)
+        bx = plot.bottom()
+        ly = plot.left()
+        ar = plot.axisRect()
+        xr = self._get_qcp_range(bx)
+        yr = self._get_qcp_range(ly)
+        if ar is None or xr is None or yr is None:
+            return
+
+        try:
+            x_coord = float(bx.pixelToCoord(px))
+            y_coord = float(ly.pixelToCoord(py))
+        except Exception:
+            return
+
+        over_y_axis = False
+        if x_coord <= xr[0]:
+            is_log = (_qt_get(ly, 'scaleType') == _qt_get(ly, 'stLogarithmic'))
+            if is_log:
+                if yr[0] > 0 and yr[1] > 0 and y_coord > 0:
+                    over_y_axis = (yr[0] * 0.8 <= y_coord <= yr[1] * 1.2)
+            else:
+                y_span = yr[1] - yr[0]
+                if y_span > 0:
+                    y_margin = 0.05 * y_span
+                    over_y_axis = (yr[0] - y_margin <= y_coord <= yr[1] + y_margin)
+
+        try:
+            if over_y_axis:
+                ar.setRangeZoomAxes([ly])
+                if self._get_y_scale_mode(plot_key) != "Manual":
+                    self._set_y_scale_mode(plot_key, "Manual", block_signals=True)
+            elif x_coord <= xr[0]:
+                ar.setRangeZoomAxes([])
+            else:
+                allow_y = bool(self._get(chk_y_zoom, 'isChecked'))
+                ar.setRangeZoomAxes([bx, ly] if allow_y else [bx])
+        except Exception:
+            pass
 
     def _adjust_spr_comp_limits(self):
         comp_plot = getattr(self, 'spr_comp_plot', None)
@@ -9707,7 +9769,10 @@ class ioliteOptimiser(QWidget):
             allow_y_pan_zoom=bool(self._get(self.chk_y_zoom_pulse, 'isChecked'))
         )
         self.pulse_plot.mouseDoubleClick.connect(self._on_pulse_mouse_dblclick)
-
+        try:
+            self.pulse_plot.mouseWheel.connect(lambda ev: self._on_plot_mouse_wheel('pulse', ev))
+        except Exception:
+            pass
         try:
             self.pulse_plot.bottom().rangeChanged.connect(lambda *_: self._on_plot_x_range_changed('pulse'))
         except Exception:
