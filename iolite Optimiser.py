@@ -2931,55 +2931,48 @@ class ioliteOptimiser(QWidget):
         self.system_is_dark = self.detect_theme()
         
         # 2. Determine Plot Theme (Matplotlib)
-        plot_is_dark = False
         if text == 'Auto':
-            plot_is_dark = self.system_is_dark
+            plot_is_dark = bool(self.system_is_dark)
         else:
             plot_is_dark = (text == 'Dark')
-            
+        self.cached_is_dark = plot_is_dark
+
         style = 'dark_background' if plot_is_dark else 'default'
-        
         try:
-            # Update global style
             plt.style.use(style)
-                    
-            # Force update existing figure backgrounds
-            # Note: We do NOT pass update_plot here for the main figure, because we handle it explicitly 
-            # below with the is_theme_change flag. Calling it here without the flag wipes the zoom.
+            theme = self._get_plot_theme()
+            self._set_container_bg(getattr(self, 'opt_plot_container', None), theme['bg_hex'])
             for fig_attr, canvas_attr, update_func in [
-                ('figure', 'canvas', None), # Main Optimiser Figure - Handled manually below
                 ('spr_figure', 'spr_canvas', self.run_spr_analysis),
                 ('pulse_figure', 'pulse_canvas', self.update_pulse_plot)
             ]:
                 if hasattr(self, fig_attr):
                     fig = getattr(self, fig_attr)
                     fig.patch.set_facecolor(plt.rcParams['figure.facecolor'])
-                    
                     if fig.axes:
                         for ax in fig.axes:
-                             ax.set_facecolor(plt.rcParams['axes.facecolor'])
-                        
-                        # Trigger redraw/data re-plot
+                            ax.set_facecolor(plt.rcParams['axes.facecolor'])
                         if update_func:
                             update_func()
-                    else:
-                        if hasattr(self, canvas_attr):
-                            getattr(self, canvas_attr).draw()
-            
-            # Save setting
+                    elif hasattr(self, canvas_attr):
+                        getattr(self, canvas_attr).draw()
+
             self.persistent_settings['theme'] = text
             self.save_settings()
-            
-            # 3. Trigger Table Refresh to update highlights
-            # This ensures table colours match the newly detected system theme
             if trigger_opt and hasattr(self, 'opt_df') and self.opt_df is not None:
                 self.run_optimisation(refresh=False, preserve_zoom=True)
-            else:
-                self.update_plot(preserve_zoom=True)
-            
+            elif hasattr(self, 'opt_plot'):
+                if self.opt_df is not None:
+                    self.update_plot(preserve_zoom=True)
+                else:
+                    self._style_qcp_plot(
+                        self.opt_plot, "Time (s)", "Intensity", theme,
+                        show_y_grid=True,
+                        allow_y_pan_zoom=bool(self._get(getattr(self, 'chk_y_zoom', None), 'isChecked'))
+                    )
+                    self.opt_plot.replot()
         except Exception as e:
             IoLog.warning(f"Theme Update Error: {e}")
-
 
     def _perform_auto_refresh(self):
         # Only refresh if widget is visible
@@ -5577,18 +5570,30 @@ class ioliteOptimiser(QWidget):
         right_layout = QVBoxLayout()
         right_layout.setContentsMargins(0, 0, 0, 0)
         
-        self.figure = Figure(figsize=(5, 3), dpi=96, constrained_layout=False); self.canvas = FigureCanvas(self.figure)
-        # Initialize with baseline margins (match resize logic)
-        self.figure.subplots_adjust(left=0.1, right=0.95, top=0.9, bottom=0.15)
-        self.canvas.mpl_connect('resize_event', self._on_plot_resize)
-        self.canvas.setMinimumHeight(200) # Allow smaller resize
-        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.canvas.updateGeometry()
-        self.canvas.mpl_connect('scroll_event', self.on_zoom)
-        self.canvas.mpl_connect('button_press_event', self.on_press)
-        self.canvas.mpl_connect('button_release_event', self.on_release)
-        self.canvas.mpl_connect('motion_notify_event', self.on_drag)
-        self.canvas.mpl_connect('pick_event', self.on_pick)
+        self.opt_plot_container = QWidget()
+        opt_plot_vbox = QVBoxLayout(self.opt_plot_container)
+        opt_plot_vbox.setContentsMargins(0, 0, 0, 0)
+        opt_plot_vbox.setSpacing(0)
+        self.opt_legend_bar = WrappingLegendBar(self.opt_plot_container)
+        self.opt_plot = IolitePlot()
+        self.opt_plot.setMinimumHeight(200)
+        self.opt_plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._style_qcp_plot(
+            self.opt_plot, "Time (s)", "Intensity", self._get_plot_theme(),
+            show_y_grid=True,
+            allow_y_pan_zoom=self.persistent_settings.get('opt_y_zoom', False)
+        )
+        self.opt_plot.mousePress.connect(self._on_opt_mouse_press)
+        self.opt_plot.mouseMove.connect(self._on_opt_mouse_move)
+        self.opt_plot.mouseRelease.connect(self._on_opt_mouse_release)
+        self.opt_plot.mouseDoubleClick.connect(self._on_opt_mouse_dblclick)
+
+        try:
+            self.opt_plot.bottom().rangeChanged.connect(lambda *_: self._on_plot_x_range_changed('opt'))
+        except Exception:
+            pass
+        opt_plot_vbox.addWidget(self.opt_legend_bar)
+        opt_plot_vbox.addWidget(self.opt_plot, 1)
         self.plot_panning = False
         
         h_ctrl1 = QHBoxLayout()
@@ -5634,7 +5639,7 @@ class ioliteOptimiser(QWidget):
         
         plot_layout.addLayout(h_ctrl1)
         plot_layout.addLayout(h_ctrl2)
-        plot_layout.addWidget(self.canvas)
+        plot_layout.addWidget(self.opt_plot_container, 1)
         
         # Results Panel (Bottom)
         results_widget = QWidget()
@@ -7982,10 +7987,97 @@ class ioliteOptimiser(QWidget):
 
         legend_bar.set_items(pills, on_restore_all=_restore_all)
 
-    def rescale_to_visible(self, rescale_x=False, rescale_y=False, ax=None, canvas=None):
+    def _on_plot_x_range_changed(self, plot_key):
+        if plot_key in self._range_guard:
+            return
+        self._range_guard.add(plot_key)
+        try:
+            if plot_key == 'opt':
+                self._update_plot_adaptive_sampling(getattr(self, 'opt_plot', None), getattr(self, '_opt_plot_series', []))
+                if self._get(getattr(self, 'chk_rescale', None), 'isChecked'):
+                    self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='opt', replot=False)
+                self._replot_queued(getattr(self, 'opt_plot', None))
+        finally:
+            self._range_guard.discard(plot_key)
+
+    def _rescale_qcp_plot(self, rescale_x=False, rescale_y=False, plot_key='opt', replot=True):
+        if plot_key == 'spr':
+            plot = getattr(self, 'spr_plot', None)
+            series = getattr(self, '_spr_plot_series', [])
+            chk_rescale = getattr(self, 'chk_rescale_spr', None)
+        elif plot_key == 'pulse':
+            plot = getattr(self, 'pulse_plot', None)
+            series = getattr(self, '_pulse_plot_series', [])
+            chk_rescale = getattr(self, 'chk_rescale_pulse', None)
+        else:
+            plot = getattr(self, 'opt_plot', None)
+            series = getattr(self, '_opt_plot_series', [])
+            chk_rescale = getattr(self, 'chk_rescale', None)
+        if plot is None:
+            return
+        if rescale_x:
+            self._range_guard.add(plot_key)
+            try:
+                if plot_key == 'spr' and getattr(self, '_spr_default_xlim', None):
+                    self._set_qcp_range(plot.bottom(), self._spr_default_xlim[0], self._spr_default_xlim[1])
+                else:
+                    xmin, xmax = float('inf'), float('-inf')
+                    for graph, x_arr, _, exclude in series:
+                        if exclude or x_arr is None or len(x_arr) == 0:
+                            continue
+                        xa = np.asarray(x_arr, dtype=float)
+                        xv = xa[np.isfinite(xa)]
+                        if len(xv) > 0:
+                            xmin = min(xmin, float(np.min(xv)))
+                            xmax = max(xmax, float(np.max(xv)))
+                    if xmin < xmax:
+                        self._set_qcp_range(plot.bottom(), xmin, xmax)
+                    else:
+                        self._set_qcp_range(plot.bottom(), 0.0, 100.0)
+            finally:
+                self._range_guard.discard(plot_key)
+            if plot_key == 'spr' and hasattr(self, '_update_spr_ext_dash'):
+                self._update_spr_ext_dash()
+                self._rebuild_spr_items()
+        if rescale_y or (chk_rescale and self._get(chk_rescale, 'isChecked')):
+            xr = self._get_qcp_range(plot.bottom())
+            ymin, ymax = float('inf'), float('-inf')
+            found_visible = False
+            for graph, x_arr, y_arr, exclude in series:
+                if exclude or not self._is_graph_visible(graph):
+                    continue
+                if y_arr is None or len(y_arr) == 0:
+                    continue
+                ya = np.asarray(y_arr, dtype=float)
+                xa = np.asarray(x_arr, dtype=float) if x_arr is not None else None
+                mask = np.isfinite(ya)
+                if xr is not None and xa is not None and len(xa) == len(ya):
+                    vis_mask = mask & (xa >= xr[0]) & (xa <= xr[1])
+                    if np.any(vis_mask):
+                        mask = vis_mask
+                yv = ya[mask]
+                if len(yv) > 0:
+                    ymin = min(ymin, float(np.min(yv)))
+                    ymax = max(ymax, float(np.max(yv)))
+                    found_visible = True
+            if found_visible:
+                margin = (ymax - ymin) * 0.10 if ymax > ymin else 1.0
+                if margin == 0:
+                    margin = 1.0
+                self._set_qcp_range(plot.left(), ymin - margin, ymax + margin)
+            else:
+                plot.rescaleAxes()
+        if replot:
+            plot.replot()
+
+    def rescale_to_visible(self, rescale_x=False, rescale_y=False, ax=None, canvas=None, plot_key=None, replot=True):
+        if plot_key is not None or ax is None:
+            pk = plot_key or 'opt'
+            if pk == 'opt' or hasattr(self, f'{pk}_plot'):
+                self._rescale_qcp_plot(rescale_x=rescale_x, rescale_y=rescale_y, plot_key=pk, replot=replot)
+                return
         if ax is None:
-            if not hasattr(self, 'figure') or not self.figure.axes: return
-            ax = self.figure.axes[0]
+            return
         if canvas is None:
             canvas = getattr(self, 'canvas', None)
 
@@ -8041,17 +8133,12 @@ class ioliteOptimiser(QWidget):
 
     def _on_opt_rescale_toggled(self, checked):
         if checked:
-            # Auto-Rescale ON -> Pan/Zoom OFF
             self._block_signals(self.chk_y_zoom, True)
             self.chk_y_zoom.setChecked(False)
             self._block_signals(self.chk_y_zoom, False)
-            
-            # Explicitly clear saved zoom limits so rescale works
+            self._apply_qcp_pan_zoom_axes(getattr(self, 'opt_plot', None), False)
             self._opt_axis_limits = None
-            
-            # Trigger Rescale
-            if hasattr(self, 'figure') and self.figure.axes:
-                self.rescale_to_visible(ax=self.figure.axes[0], canvas=self.canvas)
+            self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='opt')
         self.save_persistent_settings()
 
     def _on_spr_rescale_toggled(self, checked):
@@ -8067,10 +8154,10 @@ class ioliteOptimiser(QWidget):
 
     def _on_opt_y_zoom_toggled(self, checked):
         if checked:
-            # Pan/Zoom ON -> Auto-Rescale OFF
             self._block_signals(self.chk_rescale, True)
             self.chk_rescale.setChecked(False)
             self._block_signals(self.chk_rescale, False)
+        self._apply_qcp_pan_zoom_axes(getattr(self, 'opt_plot', None), bool(checked))
         self.save_persistent_settings()
 
     def _on_spr_y_zoom_toggled(self, checked):
@@ -8096,6 +8183,93 @@ class ioliteOptimiser(QWidget):
             self.chk_rescale_pulse.setChecked(False)
             self._block_signals(self.chk_rescale_pulse, False)
         self.save_persistent_settings()
+
+    def _rebuild_opt_regions(self):
+        t_shift = float(getattr(self, 't_start', 0.0) or 0.0)
+        if self.bg_times and getattr(self, '_opt_bg_graphs', None):
+            s, e = self.bg_times
+            self._update_vspan_graphs(self._opt_bg_graphs, s - t_shift, e - t_shift)
+        if self.sig_times and getattr(self, '_opt_sig_graphs', None):
+            s, e = self.sig_times
+            self._update_vspan_graphs(self._opt_sig_graphs, s - t_shift, e - t_shift)
+
+    def _find_opt_edge_hit(self, px, py):
+        if not hasattr(self, 'opt_plot') or self.opt_plot is None:
+            return None
+        bx = self.opt_plot.bottom()
+        x_data = bx.pixelToCoord(px)
+        x_tol = abs(bx.pixelToCoord(px + 8.0) - x_data)
+        t_shift = float(getattr(self, 't_start', 0.0) or 0.0)
+        candidates = []
+        if self.bg_times:
+            candidates.append(('bg_start', self.bg_times[0] - t_shift))
+            candidates.append(('bg_end', self.bg_times[1] - t_shift))
+        if self.sig_times:
+            candidates.append(('sig_start', self.sig_times[0] - t_shift))
+            candidates.append(('sig_end', self.sig_times[1] - t_shift))
+        best_edge, best_dist = None, x_tol
+        for name, ex in candidates:
+            d = abs(x_data - ex)
+            if d <= best_dist:
+                best_dist = d
+                best_edge = name
+        return best_edge
+
+    def _on_opt_mouse_press(self, ev):
+        if _qt_get(ev, 'button') != Qt.LeftButton:
+            return
+        px, py = self._ev_xy(ev)
+        edge = self._find_opt_edge_hit(px, py)
+        if edge:
+            self.dragged_edge = edge
+            self.opt_plot.setInteraction("iRangeDrag", False)
+            if hasattr(self, 'chk_auto'):
+                self._block_signals(self.chk_auto, True)
+                self.chk_auto.setChecked(False)
+                self._block_signals(self.chk_auto, False)
+
+    def _on_opt_mouse_move(self, ev):
+        px, py = self._ev_xy(ev)
+        if self.dragged_edge and not self.dragged_edge.startswith('spr_'):
+            val = max(0.0, float(self.opt_plot.bottom().pixelToCoord(px)))
+            t_shift = float(getattr(self, 't_start', 0.0) or 0.0)
+            sb = None
+            if self.dragged_edge == 'bg_start' and self.bg_times:
+                sb = self.spin_bg_start
+                self.bg_times = (val + t_shift, self.bg_times[1])
+            elif self.dragged_edge == 'bg_end' and self.bg_times:
+                sb = self.spin_bg_end
+                self.bg_times = (self.bg_times[0], val + t_shift)
+            elif self.dragged_edge == 'sig_start' and self.sig_times:
+                sb = self.spin_sig_start
+                self.sig_times = (val + t_shift, self.sig_times[1])
+            elif self.dragged_edge == 'sig_end' and self.sig_times:
+                sb = self.spin_sig_end
+                self.sig_times = (self.sig_times[0], val + t_shift)
+            if sb is not None:
+                self._block_signals(sb, True)
+                sb.setValue(val)
+                self._block_signals(sb, False)
+            self._rebuild_opt_regions()
+            self._replot_queued(self.opt_plot)
+        else:
+            edge = self._find_opt_edge_hit(px, py)
+            self.opt_plot.setCursor(Qt.SizeHorCursor if edge else Qt.ArrowCursor)
+
+    def _on_opt_mouse_release(self, ev):
+        if self.dragged_edge and not self.dragged_edge.startswith('spr_'):
+            self.dragged_edge = None
+            self.opt_plot.setInteraction("iRangeDrag", True)
+            self.opt_plot.setCursor(Qt.ArrowCursor)
+            xr = self._get_qcp_range(self.opt_plot.bottom())
+            yr = self._get_qcp_range(self.opt_plot.left())
+            if xr and yr:
+                self._opt_axis_limits = (xr, yr)
+            self.on_region_edited()
+
+    def _on_opt_mouse_dblclick(self, ev):
+        self.rescale_to_visible(rescale_x=True, rescale_y=True, plot_key='opt')
+
 
     def on_zoom(self, event):
         canvas = event.canvas
@@ -8809,284 +8983,127 @@ class ioliteOptimiser(QWidget):
     def update_plot(self, df=None, preserve_zoom=False, preserve_x_only=False):
         try:
             target_df = df if df is not None else self.opt_df
-            if target_df is None: return
+            if target_df is None or not hasattr(self, 'opt_plot'):
+                return
 
-            # Performance: Enable path simplification for large datasets
-            plt.rcParams['path.simplify'] = True
-            plt.rcParams['path.simplify_threshold'] = 1.0  # Aggressive simplification
-
-            # Reuse existing axes if possible to prevent layout shrinking
-            # ADAPTING TO MATCH SPR LOGIC FOR STABILITY:
-            # We explicitly clear the figure to ensure a clean slate and consistent callback connections
-            # This prevents callback accumulation and ensures 'connected on creation' logic holds true.
-
-            # Auto-Capture Limits if preserving zoom but not externally set (Robustness Fix)
             if (preserve_zoom or preserve_x_only) and self._opt_axis_limits is None:
-                if hasattr(self, 'figure') and self.figure.axes:
-                    ax = self.figure.axes[0]
-                    if preserve_x_only:
-                        # Only save X limits, let Y autoscale
-                        self._opt_axis_limits = (ax.get_xlim(), None)
-                    else:
-                        self._opt_axis_limits = (ax.get_xlim(), ax.get_ylim())
+                xr = self._get_qcp_range(self.opt_plot.bottom())
+                yr = self._get_qcp_range(self.opt_plot.left())
+                if xr is not None:
+                    self._opt_axis_limits = (xr, None if preserve_x_only else yr)
 
-            # Capture current visibility states to preserve user selections
             saved_visibility = {}
-            if (preserve_zoom or preserve_x_only) and hasattr(self, 'figure') and self.figure.axes:
-                ax = self.figure.axes[0]
-                for line in ax.lines:
-                    label = line.get_label()
-                    if label and not label.startswith('_'):
-                        saved_visibility[label] = line.get_visible()
+            if preserve_zoom or preserve_x_only:
+                for col_name, g in getattr(self, '_opt_graph_map', {}).items():
+                    saved_visibility[col_name] = self._is_graph_visible(g)
 
-            self.figure.clear()
-            
-            # Explicitly set figure facecolor from current rcParams
-            self.figure.patch.set_facecolor(plt.rcParams['figure.facecolor'])
-            
-            ax = self.figure.add_subplot(111)
-            # Connect dynamic margin update on zoom/pan (ONCE on creation)
-            ax.callbacks.connect('ylim_changed', lambda event: self._update_smart_margins(self.canvas))
-            
-            if (preserve_zoom or preserve_x_only) and self._opt_axis_limits:
-                 # We will restore these later
-                 pass
-            else:
-                 self._opt_axis_limits = None
-            
-            # Suppress smart margin updates during data loading/formatting to prevent "shudder"
-            self._suppress_margin_update = True
-            
-            # Plot Logic
-            lines = []
-            numeric_cols = target_df.select_dtypes(include=[np.number]).columns
-            # Exclude 'Time' if present
-            numeric_cols = [c for c in numeric_cols if c != 'Time']
-            
-            if len(numeric_cols) > 0:
-                # --- THEME-SAFE RANDOMIZED MEGA-PALETTE ---
-                # PERSISTENT for Optimisation Tab
-                safe_palette = self._get_theme_safe_palette(is_opt=True)
-                ax.set_prop_cycle(cycler(color=safe_palette))
+            if not (preserve_zoom or preserve_x_only):
+                self._opt_axis_limits = None
 
-                # Time Zeroing
-                t_orig = target_df['Time'].values
-                t_zeroed = t_orig - t_orig[0] if len(t_orig) > 0 else t_orig
-                t_shift = t_orig[0] if len(t_orig) > 0 else 0
-                
-                # Update Spin Box Ranges
-                if len(t_zeroed) > 0:
-                    t_max = float(np.nanmax(t_zeroed))
-                    for sb in [self.spin_bg_start, self.spin_bg_end, self.spin_sig_start, self.spin_sig_end]:
-                        sb.setRange(0, t_max)
-                
-                # Normalization
-                normalise = self._get(self.chk_norm, 'isChecked')
-                
-                plot_df = target_df.copy()
-                
-                if normalise:
-                    for c in numeric_cols:
-                        mn, mx = plot_df[c].min(), plot_df[c].max()
-                        if mx > mn: plot_df[c] = (plot_df[c]-mn)/(mx-mn)
-                        else: plot_df[c] = 0
-                
-                # Plot individual channels
-                max_vis = self._get(self.spin_max_vis, 'value')
-                limit_enabled = self._get(self.chk_limit_vis, 'isChecked')
-                
-                for i, col in enumerate(numeric_cols):
-                    # Create line as visible first (affects legend handle creation)
-                    l, = ax.plot(t_zeroed, plot_df[col], alpha=0.8, label=col)
-                    
-                    # Restore visibility from saved state if available
-                    if col in saved_visibility:
-                        l.set_visible(saved_visibility[col])
-                    # Otherwise apply limit if enabled
-                    elif limit_enabled and i >= max_vis:
-                        l.set_visible(False)
-                        
-                    lines.append(l)
-                
-                # Interactive Legend
-                # Constrained Layout handles resizing automatically
-                
-                
-                # Custom Legend Sorting (Row-First filling simulation)
-                n_items = len(lines)
-                if n_items > 0:
-                    ncols = min(10, n_items)
-                    nrows = math.ceil(n_items / ncols)
-                    self.last_opt_rows = nrows
-                    self._on_plot_resize(type('obj', (object,), {'canvas': self.canvas}))
-                    
-                    grid_size = nrows * ncols
-                    ordered_handles = [None] * grid_size
-                    ordered_labels = [None] * grid_size
-                    
-                    for i, (h, lbl) in enumerate(zip(lines, numeric_cols)):
-                        # Visual r, c (Row Major)
-                        r = i // ncols
-                        c = i % ncols
-                        
-                        # MPL linear index for Col Major (c * nrows + r)
-                        mpl_idx = c * nrows + r
-                        
-                        if mpl_idx < grid_size:
-                            ordered_handles[mpl_idx] = h
-                            ordered_labels[mpl_idx] = lbl
-                            
-                    final_handles = []
-                    final_labels = []
-                    
-                    for h, l in zip(ordered_handles, ordered_labels):
-                        if h is None:
-                            # Invisible proxy for gap (use simple Line2D)
-                            final_handles.append(Line2D([0], [0], visible=False))
-                            final_labels.append("")
-                        else:
-                            final_handles.append(h)
-                            final_labels.append(l)
+            opt_cont = getattr(self, 'opt_plot_container', None)
+            if opt_cont is not None:
+                opt_cont.setUpdatesEnabled(False)
+            try:
+                theme = self._get_plot_theme()
+                self.opt_plot.clearPlottables()
+                self.opt_plot.clearItems()
+                self._opt_plot_series = []
+                self._opt_graph_map = {}
+                self._opt_bg_graphs = None
+                self._opt_sig_graphs = None
 
-                    import matplotlib.transforms as mtransforms
-                    leg = ax.legend(final_handles, final_labels, loc='lower center', 
-                                    bbox_to_anchor=(0.5, 1.0), 
-                                    bbox_transform=mtransforms.blended_transform_factory(ax.figure.transFigure, ax.transAxes),
-                                    borderaxespad=0.5, ncol=ncols, frameon=True, fontsize='medium', 
-                                    handlelength=1.5, handletextpad=0.7, columnspacing=1.5)
-                else:
-                    import matplotlib.transforms as mtransforms
-                    leg = ax.legend(loc='lower center', 
-                                    bbox_to_anchor=(0.5, 1.0), 
-                                    bbox_transform=mtransforms.blended_transform_factory(ax.figure.transFigure, ax.transAxes),
-                                    borderaxespad=0.5, ncol=min(10, len(lines)), frameon=True, fontsize='medium', 
-                                    handlelength=1.5, handletextpad=0.7, columnspacing=1.5)
-
-                leg.get_frame().set_alpha(0.0) # Transparent frame
-                leg.get_frame().set_picker(5)
-                self.legend_frame = leg.get_frame()
-                
-                self.map_legend_to_line = {}
-                
-                # Use final_handles to safely map back to original lines (skipping proxies)
-                # Note: leg.get_lines() returns new artists created by legend, corresponding 1:1 with final_handles
-                if n_items > 0:
-                    for legline, legtext, source_h in zip(leg.get_lines(), leg.get_texts(), final_handles):
-                        # Detect proxy by checking if source_h is in our original lines list
-                        if source_h not in lines:
-                            legline.set_visible(False)
-                            legtext.set_visible(False)
-                            continue
-
-                        legline.set_picker(5)
-                        legtext.set_picker(5)
-                        self.map_legend_to_line[legline] = (source_h, True)
-                        self.map_legend_to_line[legtext] = (source_h, True)
-                        
-                        # Sync initial visibility
-                        vis = source_h.get_visible()
-                        legline.set_alpha(1.0 if vis else 0.2)
-                        legtext.set_alpha(1.0 if vis else 0.2)
-                
-                # Shaded regions (Adjusted for Time 0)
-                # Shaded regions (Adjusted for Time 0)
-                # Theme-aware colors and alpha (Visible Grey for Background, Teal/Turquoise for Signal)
-                if hasattr(self, 'cached_is_dark'):
-                    is_dark = self.cached_is_dark
-                else:
-                    is_dark = plt.rcParams['axes.facecolor'] not in ['white', '#ffffff', 'w']
-                bg_col = '#808080' if is_dark else '#9e9e9e' # Slate/Medium Grey (more visible)
-                sig_col = '#00ced1' if is_dark else '#008b8b' # Vibrant DarkTurquoise/Teal (Blue-Green)
-                v_alpha = 0.35 if is_dark else 0.25
-                
-                # Force visibility (bring to front if needed, but standard z-order is fine)
-                
-                self.opt_bg_span = None
-                self.opt_sig_span = None
-                if self.bg_times:
-                    s, e = self.bg_times
-                    self.opt_bg_span = ax.axvspan(s - t_shift, e - t_shift, color=bg_col, alpha=v_alpha, label='_nolegend_')
-                if self.sig_times:
-                    s, e = self.sig_times
-                    self.opt_sig_span = ax.axvspan(s - t_shift, e - t_shift, color=sig_col, alpha=v_alpha, label='_nolegend_')
-                    
-                # Use centralized unit
+                numeric_cols = [c for c in target_df.select_dtypes(include=[np.number]).columns if c != 'Time']
+                normalise = bool(self._get(self.chk_norm, 'isChecked'))
                 unit = getattr(self, 'cached_unit_label', "Counts")
+                y_label = "Normalised Intensity" if normalise else f"Intensity ({unit})"
 
-                ax.set_xlabel("Time (s)")
-                ax.xaxis.set_major_locator(MaxNLocator(nbins=10, prune='both'))
-                ax.ticklabel_format(useOffset=False, axis='x')
+                self._style_qcp_plot(
+                    self.opt_plot, "Time (s)", y_label, theme,
+                    show_y_grid=True,
+                    allow_y_pan_zoom=bool(self._get(getattr(self, 'chk_y_zoom', None), 'isChecked'))
+                )
+                self._set_container_bg(opt_cont, theme['bg_hex'])
 
-                # Anchored Y-Axis Label (Fixed 0.3 inches from left edge)
-                import matplotlib.transforms as mtransforms
-                ax.set_ylabel("Norm. Intensity" if normalise else f"Intensity ({unit})")
-                w_in = self.figure.get_size_inches()[0]
-                ax.yaxis.set_label_coords(0.3/w_in, 0.5, 
-                                          transform=mtransforms.blended_transform_factory(self.figure.transFigure, ax.transAxes))
-                
-                
-                # Connect dynamic margin update on zoom/pan
-                # MOVED TO AXIS CREATION TO PREVENT CALLBACK ACCUMULATION
-                # ax.callbacks.connect('ylim_changed', lambda event: self._update_smart_margins(self.canvas))
-                
-                # Initial Smart Margin Calc (Post-draw simulation)
-                # We defer this slightly or call it if renderer is ready
-                # self._update_smart_margins(self.canvas) 
+                if len(numeric_cols) > 0:
+                    safe_palette = self._get_theme_safe_palette(is_opt=True)
+                    t_orig = target_df['Time'].values
+                    t_zeroed = np.asarray(t_orig - t_orig[0] if len(t_orig) > 0 else t_orig, dtype=float)
+                    t_shift = float(t_orig[0]) if len(t_orig) > 0 else 0.0
+                    self.t_start = t_shift
 
-                # Apply SI Formatting to Y-Axis (if not normalised)
-                if not normalise:
-                    # EngFormatter with sep=" " (space before unit)
-                    ax.yaxis.set_major_formatter(EngFormatter(sep=" "))
-                
-                # Force Colors for Labels/Ticks (Fix Dark Mode Visibility)
-                # We specifically grab the 'text.color' or 'axes.labelcolor' from current params
-                # which 'style.use' sets, but sometimes gets lost in resize/clear.
-                fg_color = plt.rcParams['axes.labelcolor']
-                ax.xaxis.label.set_color(fg_color)
-                ax.yaxis.label.set_color(fg_color)
-                ax.tick_params(axis='x', colors=fg_color)
-                ax.tick_params(axis='y', colors=fg_color)
-                ax.title.set_color(fg_color)
-                for spine in ax.spines.values():
-                    spine.set_edgecolor(fg_color)
-
-                # Force tight borders
-                ax.margins(x=0)
-                
-                # Consistent layout management (Match SPR plot stability)
-                # (Removed constrained layout pad setting to preserve fixed subplots_adjust)
-                
-                # Consistent with fixed subplots_adjust, we do not call execute_constrained_layout
-
-                # --- APPLY THEME-STABLE SCALING ---
-                if (preserve_zoom or preserve_x_only) and self._opt_axis_limits:
-                    ax.set_xlim(self._opt_axis_limits[0])
-                    if self._opt_axis_limits[1] is not None:
-                        ax.set_ylim(self._opt_axis_limits[1])
-                    else:
-                        # Y limits were not saved (preserve_x_only) - autoscale Y
-                        self.rescale_to_visible(rescale_x=False, rescale_y=True, ax=ax, canvas=None)
-                    self._opt_axis_limits = None # Done
-                else:
-                    # FRESH LOAD, RECALC, or USER INTERACTION -> Rescale EVERYTHING (X and Y)
-                    self._opt_axis_limits = None
-                    
-                    # Explicitly set X limits to ensure we don't stay in (0,1) default
                     if len(t_zeroed) > 0:
-                        ax.set_xlim(0, np.nanmax(t_zeroed))
-                    
-                    
-                    # Use robust Y-rescaling (Defer draw by passing canvas=None)
-                    self.rescale_to_visible(rescale_x=True, rescale_y=True, ax=ax, canvas=None)
-                
-                # FORCE SMART MARGIN UPDATE (Ensure Formatter is accounted for before draw)
-                # Re-enable smart margins now that layout is finalized
-                self._suppress_margin_update = False
-                self._update_smart_margins(self.canvas)
-                
-                self.canvas.draw()
-                
-                self.canvas.repaint() # Force Qt repaint
+                        t_max = float(np.nanmax(t_zeroed))
+                        for sb in [self.spin_bg_start, self.spin_bg_end, self.spin_sig_start, self.spin_sig_end]:
+                            sb.setRange(0, t_max)
+
+                    plot_df = target_df.copy()
+                    if normalise:
+                        for c in numeric_cols:
+                            mn, mx = plot_df[c].min(), plot_df[c].max()
+                            plot_df[c] = (plot_df[c] - mn) / (mx - mn) if mx > mn else 0.0
+
+                    max_vis = self._get(self.spin_max_vis, 'value')
+                    limit_enabled = bool(self._get(self.chk_limit_vis, 'isChecked'))
+                    legend_entries = []
+
+                    for i, col in enumerate(numeric_cols):
+                        col_hex = safe_palette[i % len(safe_palette)]
+                        y_vals = np.asarray(plot_df[col].values, dtype=float)
+                        g = self.opt_plot.addGraph()
+                        g.setName(col)
+                        g.setData(t_zeroed, y_vals)
+                        self._style_qcp_graph(g, col_hex, lw=1.5)
+
+                        vis = saved_visibility[col] if col in saved_visibility else (not (limit_enabled and i >= max_vis))
+                        self._set_graph_visible(g, vis)
+                        self._opt_graph_map[col] = g
+                        self._opt_plot_series.append((g, t_zeroed, y_vals, False))
+                        legend_entries.append({
+                            'label': col, 'colour': col_hex, 'icon_style': 'line',
+                            'graphs': [g], 'hidable': True
+                        })
+
+                    if self.bg_times:
+                        s, e = self.bg_times
+                        self._opt_bg_graphs = self._create_vspan_graphs(self.opt_plot, s - t_shift, e - t_shift, theme['bg_shade'])
+                        for g_bg in self._opt_bg_graphs:
+                            self._opt_plot_series.append((g_bg, None, None, True))
+                    if self.sig_times:
+                        s, e = self.sig_times
+                        self._opt_sig_graphs = self._create_vspan_graphs(self.opt_plot, s - t_shift, e - t_shift, theme['sig_shade'])
+                        for g_sig in self._opt_sig_graphs:
+                            self._opt_plot_series.append((g_sig, None, None, True))
+
+                    self._wire_legend_bar(
+                        self.opt_legend_bar, legend_entries, self.opt_plot, 'opt',
+                        getattr(self, 'chk_rescale', None)
+                    )
+
+                    if (preserve_zoom or preserve_x_only) and self._opt_axis_limits:
+                        xlim, ylim = self._opt_axis_limits
+                        self._range_guard.add('opt')
+                        try:
+                            self._set_qcp_range(self.opt_plot.bottom(), xlim[0], xlim[1])
+                        finally:
+                            self._range_guard.discard('opt')
+                        if ylim is not None:
+                            self._set_qcp_range(self.opt_plot.left(), ylim[0], ylim[1])
+                        else:
+                            self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='opt', replot=False)
+                        self._opt_axis_limits = None
+                    else:
+                        self._opt_axis_limits = None
+                        self.rescale_to_visible(rescale_x=True, rescale_y=True, plot_key='opt', replot=False)
+
+                    self._update_plot_adaptive_sampling(self.opt_plot, self._opt_plot_series)
+                else:
+                    self.opt_legend_bar.set_items([])
+                    self.opt_legend_bar.set_theme(theme['bg_hex'], theme['fg_hex'])
+
+                self.opt_plot.replot()
+            finally:
+                if opt_cont is not None:
+                    opt_cont.setUpdatesEnabled(True)
         except Exception as e:
             msg = f"Plot Error: {e}"
             IoLog.error(f"iolite Optimiser: {msg}")
@@ -9354,16 +9371,17 @@ class ioliteOptimiser(QWidget):
         # Cache theme for the entire run to ensure consistency
         # Uses cached value from showEvent/apply_theme instead of re-detecting
         if not hasattr(self, 'cached_is_dark'):
-            self.cached_is_dark = (self.detect_theme() == 'dark')
+            self.cached_is_dark = bool(self.detect_theme())
 
         if self.opt_df is None:
              self.lbl_result.setText("No data loaded.")
-             # ... (axes clearing logic)
-             self.figure.clear()
-             self.figure.add_subplot(111)
-             self.canvas.draw()
-             self.canvas.flush_events()
-             self.canvas.repaint()
+             if hasattr(self, 'opt_plot'):
+                 self.opt_plot.clearPlottables()
+                 self.opt_plot.clearItems()
+                 self._opt_plot_series = []
+                 self.opt_plot.replot()
+             if hasattr(self, 'opt_legend_bar'):
+                 self.opt_legend_bar.set_items([])
              self.table.setRowCount(0)
              self.lbl_opt_rr.setText("- Hz")
              self.lbl_opt_speed.setText("- µm s⁻¹")
@@ -9575,11 +9593,13 @@ class ioliteOptimiser(QWidget):
             cols = [c for c in self.opt_df.columns if c != 'Time']
             if not cols:
                  self.lbl_result.setText("No valid data channels.")
-                 # Clear UI if only Time remains (e.g. TotalBeam filtered out)
-                 self.figure.add_subplot(111)
-                 self.canvas.draw()
-                 self.canvas.flush_events()
-                 self.canvas.repaint()
+                 if hasattr(self, 'opt_plot'):
+                     self.opt_plot.clearPlottables()
+                     self.opt_plot.clearItems()
+                     self._opt_plot_series = []
+                     self.opt_plot.replot()
+                 if hasattr(self, 'opt_legend_bar'):
+                     self.opt_legend_bar.set_items([])
                  self.table.setRowCount(0)
             # self.lbl_target_at.setText(f"Target: {sync.get('Target Acquisition Time (ms)', 0):.1f} ms") # REMOVED
             
