@@ -69,28 +69,6 @@ except ImportError:
     find_peaks = None
     peak_widths = None
 
-try:
-    import matplotlib
-    import matplotlib.pyplot as plt
-    
-    # Try unified QtAgg backend (supports both Qt 5 & Qt 6)
-    try:
-        matplotlib.use('qtagg')
-        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
-    except Exception:
-        matplotlib.use('Qt5Agg')
-        from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
-        
-    from matplotlib.figure import Figure
-    from matplotlib.ticker import MaxNLocator, EngFormatter
-    from cycler import cycler
-    from matplotlib.lines import Line2D
-    import matplotlib.colors as mcolors
-except Exception as e:
-    print(f"Import Error: {e}")
-    print(traceback.format_exc())
-
-
 # iolite-specific imports (PythonQt)
 from iolite.QtGui import (QAction, QSizePolicy, QWidget, QLabel, QDoubleSpinBox, QSpinBox, QCheckBox, 
                           QComboBox, QGridLayout, QHBoxLayout, QVBoxLayout, QGroupBox, QFormLayout, 
@@ -2762,10 +2740,7 @@ class ioliteOptimiser(QWidget):
         self._pulse_plot_series = []
         self._spr_peak_hit_targets = []
         self._range_guard = set()
-        self._suppress_margin_update = False # Flag to prevent margin shudder during rebuilds
         self.dragged_edge = None # For interactive region adjustment
-        self.last_opt_rows = 1
-        self.last_spr_rows = 1
         self.t_start = 0.0
         self.channel_dwells = {} # Map channel_name -> dwell_ms
         self.settings_json_path = None
@@ -2793,13 +2768,6 @@ class ioliteOptimiser(QWidget):
         self.refresh_timer.setSingleShot(True)
         self.refresh_timer.setInterval(500)
         self.refresh_timer.timeout.connect(self._perform_auto_refresh)
-
-        # Delayed click detection for legend (ensures double-click works with large datasets)
-        self._legend_click_timer = QTimer(self)
-        self._legend_click_timer.setSingleShot(True)
-        self._legend_click_timer.setInterval(300)  # 300ms window for double-click
-        self._legend_click_timer.timeout.connect(self._execute_legend_single_click)
-        self._pending_legend_click = None  # Stores (target_obj, target_list, canvas, ax, l_map, l_chk_rescale)
         
         # Debounce timer for SPR peak detection
         self.spr_debounce_timer = QTimer(self)
@@ -2923,25 +2891,23 @@ class ioliteOptimiser(QWidget):
                     self._block_signals(cb, True)
                     try:
                         cb.setCurrentText(text)
-                    except:
+                    except Exception:
                         pass
                     self._block_signals(cb, False)
         
         # 1. Determine System Theme (Table/UI)
         self.system_is_dark = self.detect_theme()
         
-        # 2. Determine Plot Theme (Matplotlib)
+        # 2. Determine Plot Theme
         if text == 'Auto':
             plot_is_dark = bool(self.system_is_dark)
         else:
             plot_is_dark = (text == 'Dark')
         self.cached_is_dark = plot_is_dark
-
-        style = 'dark_background' if plot_is_dark else 'default'
+            
         try:
-            plt.style.use(style)
             theme = self._get_plot_theme()
-            for cont_attr in ('opt_plot_container', 'spr_plot_container'):
+            for cont_attr in ('opt_plot_container', 'spr_plot_container', 'pulse_plot_container'):
                 self._set_container_bg(getattr(self, cont_attr, None), theme['bg_hex'])
             self._set_comp_title_style(getattr(self, 'lbl_spr_comp_title', None), theme)
 
@@ -2958,18 +2924,21 @@ class ioliteOptimiser(QWidget):
                     self._style_qcp_plot(self.spr_comp_plot, "Rel. Time (ms)", "", theme, show_y_grid=True)
                     self.spr_comp_plot.replot()
 
-            if hasattr(self, 'pulse_figure'):
-                fig = self.pulse_figure
-                fig.patch.set_facecolor(plt.rcParams['figure.facecolor'])
-                if fig.axes:
-                    for ax in fig.axes:
-                        ax.set_facecolor(plt.rcParams['axes.facecolor'])
-                    self.update_pulse_plot()
-                elif hasattr(self, 'pulse_canvas'):
-                    self.pulse_canvas.draw()
+            if hasattr(self, 'pulse_plot') and getattr(self, 'pulse_results', None):
+                self.update_pulse_plot(preserve_zoom=True)
+            elif hasattr(self, 'pulse_plot'):
+                self._style_qcp_plot(
+                    self.pulse_plot, "Time (s)", "Intensity", theme,
+                    show_y_grid=True,
+                    allow_y_pan_zoom=bool(self._get(getattr(self, 'chk_y_zoom_pulse', None), 'isChecked'))
+                )
+                self.pulse_plot.replot()
 
+            # Save setting
             self.persistent_settings['theme'] = text
             self.save_settings()
+            
+            # 3. Trigger Table Refresh to update highlights
             if trigger_opt and hasattr(self, 'opt_df') and self.opt_df is not None:
                 self.run_optimisation(refresh=False, preserve_zoom=True)
             elif hasattr(self, 'opt_plot'):
@@ -2982,8 +2951,10 @@ class ioliteOptimiser(QWidget):
                         allow_y_pan_zoom=bool(self._get(getattr(self, 'chk_y_zoom', None), 'isChecked'))
                     )
                     self.opt_plot.replot()
+            
         except Exception as e:
             IoLog.warning(f"Theme Update Error: {e}")
+
 
     def _perform_auto_refresh(self):
         # Only refresh if widget is visible
@@ -3779,7 +3750,7 @@ class ioliteOptimiser(QWidget):
 
         # Exclusion tracking
         self.spr_excluded_peaks = {} # isotope -> set of peak indices
-        self.spr_peak_label_map = {} # artist -> peak index
+        self._spr_peak_hit_targets = []
         
         # Caching & Per-Channel States
         self.spr_channel_prominence = {} # isotope -> user's preferred prominence
@@ -6230,7 +6201,7 @@ class ioliteOptimiser(QWidget):
         
         # Manually trigger rescale if enabled
         if hasattr(self, 'chk_rescale') and self._get(self.chk_rescale, 'isChecked'):
-            self.rescale_to_visible()
+            self.rescale_to_visible(plot_key='opt')
 
     def _update_mode_visibility(self):
         mode = self._get(self.cmb_mode, 'currentText')
@@ -7101,230 +7072,6 @@ class ioliteOptimiser(QWidget):
             IoLog.error(f"iolite Optimiser: Error resolving dwell times: {e}")
             return {}
 
-    # --- PLOT INTERACTION ---
-    def _on_plot_resize(self, event):
-        """
-        Dynamically adjusts margins to maintain constant pixel offsets for labels/legend.
-        This ensures the plot scales perfectly with the splitter and window.
-        """
-        canvas = getattr(event, 'canvas', None)
-        if not canvas:
-            # Fallback for manual calls
-            for c in [getattr(self, 'canvas', None), getattr(self, 'spr_canvas', None)]:
-                if c: self._on_plot_resize(type('obj', (object,), {'canvas': c}))
-            return
-
-        fig = canvas.figure
-        w, h = fig.get_size_inches() * fig.dpi
-        if w == 0 or h == 0: return
-
-        # Inch-Based Margins (DPI Aware)
-        # Prevents scaling issues on high-DPI screens
-        r_in = 0.2
-        b_in = 0.55
-        
-        # Dynamic row-aware top padding (Inches)
-        if canvas == getattr(self, 'canvas', None):
-            rows = getattr(self, 'last_opt_rows', 1)
-        elif canvas == getattr(self, 'pulse_canvas', None):
-            rows = getattr(self, 'last_pulse_rows', 1)
-        else:
-            rows = getattr(self, 'last_spr_rows', 1)
-        # Base 0.25 in + 0.20 in per row (~24px base + 19px per row at 96 DPI) - Tighter as requested
-        t_in = 0.25 + (rows * 0.20)
-        
-        # Convert to Pixels for margin manager
-        r_px = r_in * fig.dpi
-        b_px = b_in * fig.dpi
-        t_px = t_in * fig.dpi
-
-        # Smart Margins Calculation
-        # Instead of fixed l_px, we calculate it!
-        self._update_smart_margins(canvas, override_margins={'top': t_px, 'bottom': b_px, 'right': r_px})
-
-    def _update_smart_margins(self, canvas, override_margins=None):
-        """
-        Calculates and applies the exact left margin needed to fit the Y-axis label and tick numbers.
-        Keeps the right edge fixed.
-        """
-        if not canvas: return
-        # Check suppression flag
-        if getattr(self, '_suppress_margin_update', False): return
-
-        fig = canvas.figure
-        ax = fig.axes[0] if fig.axes else None
-        if not ax: return
-
-        # Calculate dimensions first
-        w, h = fig.get_size_inches() * fig.dpi
-        if w == 0 or h == 0: return
-
-        # Get Renderer
-        try:
-            renderer = canvas.get_renderer()
-        except:
-            # If renderer not ready yet (before first draw), use estimate
-             renderer = None
-
-        # l_px Logic Refactor (Inch-based)
-        anchor_in = 0.3
-        anchor_px = anchor_in * fig.dpi
-        
-        l_px = 55 # Default fallback
-        
-        if renderer:
-            try:
-                # FORCE TICK UPDATE
-                ax.yaxis.get_tightbbox(renderer)
-
-                # 1. Measure Y-Axis Tick Labels (Max Visible Width)
-                tick_width = 0
-                ylim = ax.get_ylim()
-                y_min, y_max = sorted(ylim)
-                
-                for tick in ax.yaxis.get_major_ticks():
-                    loc = tick.get_loc()
-                    if y_min <= loc <= y_max:
-                        label = tick.label1 # Left label
-                        if label.get_visible():
-                            bbox = label.get_window_extent(renderer)
-                            if bbox.width > tick_width:
-                                tick_width = bbox.width
-                
-                # 2. Measure Y-Axis Label
-                ylabel = ax.yaxis.get_label()
-                label_width = ylabel.get_window_extent(renderer).width
-                
-                # Gap settings
-                gap = 2 
-                
-                # Total Required Left Margin
-                # AnchorPX + LabelWidth + Gap + TickWidth + Gap
-                calc_l_px = anchor_px + label_width + gap + tick_width + 2
-                l_px = max(anchor_px + 20, calc_l_px) 
-                
-            except Exception as e:
-                pass
-        
-        # RE-ASSERT LABEL ANCHOR (Prevent drift during pan/zoom)
-        if ax:
-            import matplotlib.transforms as mtransforms
-            # 0.3 inches from left edge
-            ax.yaxis.set_label_coords(anchor_px/w, 0.5, 
-                                      transform=mtransforms.blended_transform_factory(fig.transFigure, ax.transAxes))
-
-        # Apply Margins (w, h already calculated above)
-        
-        # Use overrides or defaults
-        # We need to preserve current top/bottom/right if not provided?
-        # But subplots_adjust takes all.
-        # We should store them or recalculate them.
-        
-        # Recalculate defaults if not passed (similar to _on_plot_resize logic)
-        if not override_margins:
-            if canvas == getattr(self, 'canvas', None):
-                rows = getattr(self, 'last_opt_rows', 1)
-            elif canvas == getattr(self, 'pulse_canvas', None):
-                rows = getattr(self, 'last_pulse_rows', 1)
-            else:
-                rows = getattr(self, 'last_spr_rows', 1)
-            # Match tuned inch-based logic
-            t_px = (0.25 + (rows * 0.20)) * fig.dpi
-            b_px = 0.55 * fig.dpi
-            r_px = 0.2 * fig.dpi
-        else:
-            t_px = override_margins.get('top', 42)
-            b_px = override_margins.get('bottom', 50)
-            r_px = override_margins.get('right', 20)
-
-        # Apply
-        fig.subplots_adjust(
-            left = l_px / w,
-            right = 1.0 - (r_px / w),
-            top = 1.0 - (t_px / h),
-            bottom = b_px / h
-        )
-        if canvas == getattr(self, 'spr_canvas', None):
-            self._adjust_spr_comp_limits()
-
-    def _adjust_spr_comp_limits(self):
-        comp_plot = getattr(self, 'spr_comp_plot', None)
-        t_ms = getattr(self, '_spr_comp_t_ms', None)
-        y_norm = getattr(self, '_spr_comp_y', None)
-        if comp_plot is None or t_ms is None or y_norm is None or len(t_ms) < 2:
-            return
-
-        t_data_min = float(t_ms[0])
-        t_max_nat = float(t_ms[-1])
-        if t_max_nat <= t_data_min:
-            return
-
-        pulse_span_ms = max(10.0, t_max_nat)
-        t_min = min(t_data_min, -0.12 * pulse_span_ms)
-
-        y_min_nat = -0.10
-        y_max_nat = 1.10
-
-        ext_left = getattr(self, '_spr_comp_ext_left', None)
-        ext_right = getattr(self, '_spr_comp_ext_right', None)
-        if ext_left is not None:
-            if t_min < t_data_min:
-                ext_left.setData(np.array([t_min, t_data_min]), np.array([float(y_norm[0]), float(y_norm[0])]))
-            else:
-                ext_left.setData(np.array([]), np.array([]))
-
-        stats_ann = getattr(self, '_spr_stats_ann', None)
-        stats_visible = False
-        if stats_ann is not None:
-            vis_attr = _qt_get(stats_ann, 'visible')
-            stats_visible = True if vis_attr is None else bool(vis_attr)
-
-        if not stats_visible:
-            if ext_right is not None:
-                ext_right.setData(np.array([]), np.array([]))
-            self._set_qcp_range(comp_plot.bottom(), t_min, t_max_nat)
-            self._set_qcp_range(comp_plot.left(), y_min_nat, y_max_nat)
-            return
-
-        w_px = float(_qt_get(comp_plot, 'width') or 220)
-        h_px = float(_qt_get(comp_plot, 'height') or 280)
-        leg_w_frac = max(0.35, min(0.88, 145.0 / max(w_px, 160.0)))
-        leg_h_frac = max(0.28, min(0.68, 140.0 / max(h_px, 200.0)))
-
-        y_bot_frac = max(0.15, 1.0 - leg_h_frac - 0.04)
-        x_left_frac = 1.0 - leg_w_frac - 0.05
-
-        y_thresh = y_min_nat + y_bot_frac * (y_max_nat - y_min_nat)
-        conflict_mask = y_norm >= y_thresh
-        t_max_use = t_max_nat
-
-        if np.any(conflict_mask) and x_left_frac >= 0.16:
-            t_conflict = float(np.max(t_ms[conflict_mask]))
-            t_max_req = t_min + (t_conflict - t_min) / x_left_frac
-            t_max_use = min(max(t_max_nat, t_max_req), t_max_nat * 2.2)
-
-        x_leg_start_ms = t_min + max(0.0, (1.0 - leg_w_frac - 0.03)) * (t_max_use - t_min)
-        under_leg_mask = t_ms >= x_leg_start_ms
-        y_max_use = y_max_nat
-        if np.any(under_leg_mask):
-            y_peak_under_leg = float(np.max(y_norm[under_leg_mask]))
-            zero_frac = 0.10 / 1.20
-            if y_bot_frac > zero_frac:
-                y_needed = y_peak_under_leg * (1.0 - zero_frac) / (y_bot_frac - zero_frac)
-                if y_needed > y_max_nat:
-                    y_max_use = y_needed
-
-        y_min_use = -y_max_use * (0.10 / 1.10)
-
-        if ext_right is not None:
-            if t_max_use > t_max_nat:
-                ext_right.setData(np.array([t_max_nat, t_max_use]), np.array([float(y_norm[-1]), float(y_norm[-1])]))
-            else:
-                ext_right.setData(np.array([]), np.array([]))
-
-        self._set_qcp_range(comp_plot.bottom(), t_min, t_max_use)
-        self._set_qcp_range(comp_plot.left(), y_min_use, y_max_use)
-
     # --- QCUSTOMPLOT HELPERS & INTERACTION ---
     @staticmethod
     def _ev_xy(ev):
@@ -7569,278 +7316,6 @@ class ioliteOptimiser(QWidget):
         except Exception:
             pass
 
-    def _update_pulse_markers(self):
-        plot = getattr(self, 'pulse_plot', None)
-        marker_entries = getattr(self, '_pulse_marker_graphs', None)
-        if plot is None or not marker_entries:
-            return
-        xr = self._get_qcp_range(plot.bottom())
-        for entry in marker_entries:
-            g, x_arr, col, cur_state = entry
-            if x_arr is None or len(x_arr) == 0:
-                continue
-            n_vis = len(x_arr)
-            if xr is not None and n_vis > 2:
-                try:
-                    if x_arr[0] <= x_arr[-1]:
-                        i0 = int(np.searchsorted(x_arr, xr[0], side='left'))
-                        i1 = int(np.searchsorted(x_arr, xr[1], side='right'))
-                        n_vis = max(0, i1 - i0)
-                except Exception:
-                    n_vis = len(x_arr)
-            show_mkr = (n_vis <= 250)
-            if show_mkr != cur_state:
-                entry[3] = show_mkr
-                try:
-                    if show_mkr:
-                        g.setScatterStyle("ssDisc", 5, col, col)
-                    else:
-                        g.setScatterStyle("ssNone", 0, col, col)
-                except Exception:
-                    pass
-
-    def _apply_pulse_overlay_style(self, mode=None):
-        overlays = getattr(self, '_pulse_overlay_graphs', None)
-        if not overlays:
-            return
-        if mode is None:
-            mode = self._get(getattr(self, 'cmb_pulse_overlay', None), 'currentText') or "Off"
-        state = getattr(self, '_pulse_overlay_state', None)
-        if state is None:
-            self._pulse_overlay_state = {}
-            state = self._pulse_overlay_state
-        empty_arr = np.array([], dtype=float)
-        for g_ov, _t_starts, _t_ends, _box_avgs, col_hex in overlays:
-            ov_col = QColor(col_hex)
-            ov_fill = QColor(ov_col.red(), ov_col.green(), ov_col.blue(), 95)
-            if mode == "Area Fill":
-                self._style_qcp_graph(g_ov, ov_col, lw=1.5)
-                try:
-                    g_ov.brush = QBrush(ov_fill)
-                except Exception:
-                    pass
-            elif mode == "Dwell Boxes":
-                self._style_qcp_graph(g_ov, ov_col, lw=2.0)
-                try:
-                    g_ov.brush = QBrush(ov_fill)
-                except Exception:
-                    pass
-            elif mode == "Curve Highlight":
-                self._style_qcp_graph(g_ov, ov_col, lw=3.0)
-                try:
-                    g_ov.brush = QBrush()
-                except Exception:
-                    pass
-            else:
-                try:
-                    g_ov.brush = QBrush()
-                except Exception:
-                    pass
-                g_ov.setData(empty_arr, empty_arr)
-                state[id(g_ov)] = None
-
-    def _on_pulse_overlay_changed(self, *_args):
-        self._apply_pulse_overlay_style()
-        self._update_pulse_overlays()
-        self._replot_queued(getattr(self, 'pulse_plot', None))
-
-    def _update_pulse_overlays(self):
-        plot = getattr(self, 'pulse_plot', None)
-        overlays = getattr(self, '_pulse_overlay_graphs', None)
-        theo_xy = getattr(self, '_pulse_theo_xy', None)
-        if plot is None or not overlays or not theo_xy:
-            return
-        mode = self._get(getattr(self, 'cmb_pulse_overlay', None), 'currentText') or "Off"
-        if mode == "Off":
-            return
-        t_theo, y_theo = theo_xy
-        if len(t_theo) < 2:
-            return
-        xr = self._get_qcp_range(plot.bottom())
-        x_lo, x_hi = xr if xr is not None else (float(t_theo[0]), float(t_theo[-1]))
-
-        state = getattr(self, '_pulse_overlay_state', None)
-        if state is None:
-            self._pulse_overlay_state = {}
-            state = self._pulse_overlay_state
-        empty_arr = np.array([], dtype=float)
-        max_vis_windows = 15
-
-        for g_ov, t_starts, t_ends, box_avgs, _col_hex in overlays:
-            if not self._is_graph_visible(g_ov):
-                continue
-            if len(t_starts) == 0:
-                if state.get(id(g_ov), 'unset') is not None:
-                    g_ov.setData(empty_arr, empty_arr)
-                    state[id(g_ov)] = None
-                continue
-            i0 = int(np.searchsorted(t_ends, x_lo, side='left'))
-            i1 = int(np.searchsorted(t_starts, x_hi, side='right'))
-            n_vis = i1 - i0
-            if n_vis <= 0 or n_vis > max_vis_windows:
-                if state.get(id(g_ov), 'unset') is not None:
-                    g_ov.setData(empty_arr, empty_arr)
-                    state[id(g_ov)] = None
-                continue
-
-            cache_key = (mode, i0, i1)
-            if state.get(id(g_ov)) == cache_key:
-                continue
-
-            ts_vis = t_starts[i0:i1]
-            te_vis = t_ends[i0:i1]
-            next_ts = np.empty(n_vis, dtype=float)
-            if n_vis > 1:
-                next_ts[:-1] = ts_vis[1:]
-            next_ts[-1] = t_starts[i1] if i1 < len(t_starts) else (te_vis[-1] + 1e-6)
-            gaps = next_ts - te_vis
-            t_gaps = np.where(gaps > 0.0, te_vis + 0.5 * gaps, te_vis + 1e-9)
-
-            if mode == "Dwell Boxes":
-                xs = np.empty(n_vis * 3, dtype=float)
-                ys = np.empty(n_vis * 3, dtype=float)
-                xs[0::3] = ts_vis
-                xs[1::3] = te_vis
-                xs[2::3] = t_gaps
-                ys[0::3] = box_avgs[i0:i1]
-                ys[1::3] = box_avgs[i0:i1]
-                ys[2::3] = np.nan
-                g_ov.setData(xs, ys)
-            else:
-                j0s = np.searchsorted(t_theo, ts_vis, side='right')
-                j1s = np.searchsorted(t_theo, te_vis, side='left')
-                counts = np.maximum(0, j1s - j0s)
-                y_starts = np.interp(ts_vis, t_theo, y_theo)
-                y_ends = np.interp(te_vis, t_theo, y_theo)
-                total_len = int(np.sum(counts)) + 3 * n_vis
-                xs = np.empty(total_len, dtype=float)
-                ys = np.empty(total_len, dtype=float)
-                pos = 0
-                for k in range(n_vis):
-                    m = int(counts[k])
-                    xs[pos] = ts_vis[k]
-                    ys[pos] = y_starts[k]
-                    if m > 0:
-                        j0 = int(j0s[k])
-                        j1 = int(j1s[k])
-                        xs[pos + 1:pos + 1 + m] = t_theo[j0:j1]
-                        ys[pos + 1:pos + 1 + m] = y_theo[j0:j1]
-                    xs[pos + 1 + m] = te_vis[k]
-                    ys[pos + 1 + m] = y_ends[k]
-                    xs[pos + 2 + m] = t_gaps[k]
-                    ys[pos + 2 + m] = np.nan
-                    pos += m + 3
-                g_ov.setData(xs, ys)
-            state[id(g_ov)] = cache_key
-
-    def _wire_legend_bar(self, legend_bar, entries, plot, plot_key, chk_rescale=None, hidden_set=None):
-        """
-        Populate or update in-place a WrappingLegendBar with interactive LegendItemWidgets.
-        entries: list of dicts {'label', 'colour', 'icon_style', 'graphs', 'hidable'}
-        """
-        theme = self._get_plot_theme()
-        legend_bar.set_theme(theme['bg_hex'], theme['fg_hex'])
-
-        def _sync_hidden(entry, visible):
-            if hidden_set is None:
-                return
-            lbl = entry['label']
-            if visible:
-                hidden_set.discard(lbl)
-            else:
-                hidden_set.add(lbl)
-
-        def _after_vis_change():
-            series_attr = {'opt': '_opt_plot_series', 'spr': '_spr_plot_series', 'pulse': '_pulse_plot_series'}.get(plot_key)
-            if series_attr:
-                self._update_plot_adaptive_sampling(plot, getattr(self, series_attr, []))
-            if plot_key == 'pulse':
-                self._update_pulse_overlays()
-            if self._get_y_scale_mode(plot_key) != "Manual":
-                self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key=plot_key)
-            else:
-                plot.replot()
-
-        def _on_click(pill):
-            entry = pill._entry_ref
-            if not entry.get('hidable', True):
-                return
-            new_vis = not pill.active
-            for g in entry['graphs']:
-                self._set_graph_visible(g, new_vis)
-            pill.set_active(new_vis)
-            _sync_hidden(entry, new_vis)
-            _after_vis_change()
-
-        def _on_dblclick(pill):
-            pills_ref = legend_bar._items
-            hidable_pills = [pw for pw in pills_ref if pw._entry_ref.get('hidable', True)]
-            others_visible = any(pw.active for pw in hidable_pills if pw is not pill)
-            restore_all = not others_visible
-            for pw in pills_ref:
-                ent = pw._entry_ref
-                if not ent.get('hidable', True):
-                    vis = True
-                elif restore_all:
-                    vis = True
-                else:
-                    vis = (pw is pill)
-                for g in ent['graphs']:
-                    self._set_graph_visible(g, vis)
-                pw.set_active(vis)
-                _sync_hidden(ent, vis)
-            _after_vis_change()
-
-        def _restore_all():
-            for pw in legend_bar._items:
-                ent = pw._entry_ref
-                for g in ent['graphs']:
-                    self._set_graph_visible(g, True)
-                pw.set_active(True)
-                _sync_hidden(ent, True)
-            _after_vis_change()
-
-        new_sig = [(e['label'], e.get('icon_style', 'line'), e.get('hidable', True)) for e in entries]
-        old_items = getattr(legend_bar, '_items', [])
-        old_sig = [
-            (pw.label_text, pw.icon_w.icon_style, pw.hidable)
-            for pw in old_items
-        ] if len(old_items) == len(entries) else None
-
-        if old_sig == new_sig and len(old_items) > 0:
-            for pw, ent in zip(old_items, entries):
-                pw._entry_ref = ent
-                pw.on_click = _on_click
-                pw.on_dblclick = _on_dblclick
-                new_col = QColor(ent['colour'])
-                if pw.icon_w.colour != new_col:
-                    pw.icon_w.colour = new_col
-                    pw.icon_w.update()
-                pw.set_theme(theme['fg_hex'])
-                initial_vis = any(self._is_graph_visible(g) for g in ent['graphs']) if ent['graphs'] else True
-                if pw.active != initial_vis:
-                    pw.set_active(initial_vis)
-            legend_bar._on_restore_all = _restore_all
-            return
-
-        pills = []
-        for ent in entries:
-            pw = LegendItemWidget(
-                ent['label'], ent['colour'],
-                icon_style=ent.get('icon_style', 'line'),
-                hidable=ent.get('hidable', True),
-                on_click=_on_click,
-                on_dblclick=_on_dblclick,
-                parent=legend_bar,
-            )
-            pw._entry_ref = ent
-            pw.set_theme(theme['fg_hex'])
-            initial_vis = any(self._is_graph_visible(g) for g in ent['graphs']) if ent['graphs'] else True
-            pw.set_active(initial_vis)
-            pills.append(pw)
-
-        legend_bar.set_items(pills, on_restore_all=_restore_all)
-
     def _wire_legend_bar(self, legend_bar, entries, plot, plot_key, chk_rescale=None, hidden_set=None):
         """
         Populate or update in-place a WrappingLegendBar with interactive LegendItemWidgets.
@@ -7963,10 +7438,93 @@ class ioliteOptimiser(QWidget):
                 if self._get(getattr(self, 'chk_rescale', None), 'isChecked'):
                     self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='opt', replot=False)
                 self._replot_queued(getattr(self, 'opt_plot', None))
+            elif plot_key == 'pulse':
+                self._update_plot_adaptive_sampling(getattr(self, 'pulse_plot', None), getattr(self, '_pulse_plot_series', []))
+                if self._get(getattr(self, 'chk_rescale_pulse', None), 'isChecked'):
+                    self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='pulse', replot=False)
+                self._replot_queued(getattr(self, 'pulse_plot', None))
         finally:
             self._range_guard.discard(plot_key)
 
-    def _rescale_qcp_plot(self, rescale_x=False, rescale_y=False, plot_key='opt', replot=True):
+    def _adjust_spr_comp_limits(self):
+        comp_plot = getattr(self, 'spr_comp_plot', None)
+        t_ms = getattr(self, '_spr_comp_t_ms', None)
+        y_norm = getattr(self, '_spr_comp_y', None)
+        if comp_plot is None or t_ms is None or y_norm is None or len(t_ms) < 2:
+            return
+
+        t_data_min = float(t_ms[0])
+        t_max_nat = float(t_ms[-1])
+        if t_max_nat <= t_data_min:
+            return
+
+        pulse_span_ms = max(10.0, t_max_nat)
+        t_min = min(t_data_min, -0.12 * pulse_span_ms)
+
+        y_min_nat = -0.10
+        y_max_nat = 1.10
+
+        ext_left = getattr(self, '_spr_comp_ext_left', None)
+        ext_right = getattr(self, '_spr_comp_ext_right', None)
+        if ext_left is not None:
+            if t_min < t_data_min:
+                ext_left.setData(np.array([t_min, t_data_min]), np.array([float(y_norm[0]), float(y_norm[0])]))
+            else:
+                ext_left.setData(np.array([]), np.array([]))
+
+        stats_ann = getattr(self, '_spr_stats_ann', None)
+        stats_visible = False
+        if stats_ann is not None:
+            vis_attr = _qt_get(stats_ann, 'visible')
+            stats_visible = True if vis_attr is None else bool(vis_attr)
+
+        if not stats_visible:
+            if ext_right is not None:
+                ext_right.setData(np.array([]), np.array([]))
+            self._set_qcp_range(comp_plot.bottom(), t_min, t_max_nat)
+            self._set_qcp_range(comp_plot.left(), y_min_nat, y_max_nat)
+            return
+
+        w_px = float(_qt_get(comp_plot, 'width') or 220)
+        h_px = float(_qt_get(comp_plot, 'height') or 280)
+        leg_w_frac = max(0.35, min(0.88, 145.0 / max(w_px, 160.0)))
+        leg_h_frac = max(0.28, min(0.68, 140.0 / max(h_px, 200.0)))
+
+        y_bot_frac = max(0.15, 1.0 - leg_h_frac - 0.04)
+        x_left_frac = 1.0 - leg_w_frac - 0.05
+
+        y_thresh = y_min_nat + y_bot_frac * (y_max_nat - y_min_nat)
+        conflict_mask = y_norm >= y_thresh
+        t_max_use = t_max_nat
+
+        if np.any(conflict_mask) and x_left_frac >= 0.16:
+            t_conflict = float(np.max(t_ms[conflict_mask]))
+            t_max_req = t_min + (t_conflict - t_min) / x_left_frac
+            t_max_use = min(max(t_max_nat, t_max_req), t_max_nat * 2.2)
+
+        x_leg_start_ms = t_min + max(0.0, (1.0 - leg_w_frac - 0.03)) * (t_max_use - t_min)
+        under_leg_mask = t_ms >= x_leg_start_ms
+        y_max_use = y_max_nat
+        if np.any(under_leg_mask):
+            y_peak_under_leg = float(np.max(y_norm[under_leg_mask]))
+            zero_frac = 0.10 / 1.20
+            if y_bot_frac > zero_frac:
+                y_needed = y_peak_under_leg * (1.0 - zero_frac) / (y_bot_frac - zero_frac)
+                if y_needed > y_max_nat:
+                    y_max_use = y_needed
+
+        y_min_use = -y_max_use * (0.10 / 1.10)
+
+        if ext_right is not None:
+            if t_max_use > t_max_nat:
+                ext_right.setData(np.array([t_max_nat, t_max_use]), np.array([float(y_norm[-1]), float(y_norm[-1])]))
+            else:
+                ext_right.setData(np.array([]), np.array([]))
+
+        self._set_qcp_range(comp_plot.bottom(), t_min, t_max_use)
+        self._set_qcp_range(comp_plot.left(), y_min_use, y_max_use)
+
+    def rescale_to_visible(self, rescale_x=False, rescale_y=False, plot_key='opt', replot=True):
         if plot_key == 'spr':
             plot = getattr(self, 'spr_plot', None)
             series = getattr(self, '_spr_plot_series', [])
@@ -7979,8 +7537,10 @@ class ioliteOptimiser(QWidget):
             plot = getattr(self, 'opt_plot', None)
             series = getattr(self, '_opt_plot_series', [])
             chk_rescale = getattr(self, 'chk_rescale', None)
+
         if plot is None:
             return
+
         if rescale_x:
             self._range_guard.add(plot_key)
             try:
@@ -8002,13 +7562,16 @@ class ioliteOptimiser(QWidget):
                         self._set_qcp_range(plot.bottom(), 0.0, 100.0)
             finally:
                 self._range_guard.discard(plot_key)
-            if plot_key == 'spr' and hasattr(self, '_update_spr_ext_dash'):
+
+            if plot_key == 'spr':
                 self._update_spr_ext_dash()
                 self._rebuild_spr_items()
+
         if rescale_y or (chk_rescale and self._get(chk_rescale, 'isChecked')):
             xr = self._get_qcp_range(plot.bottom())
             ymin, ymax = float('inf'), float('-inf')
             found_visible = False
+
             for graph, x_arr, y_arr, exclude in series:
                 if exclude or not self._is_graph_visible(graph):
                     continue
@@ -8026,6 +7589,7 @@ class ioliteOptimiser(QWidget):
                     ymin = min(ymin, float(np.min(yv)))
                     ymax = max(ymax, float(np.max(yv)))
                     found_visible = True
+
             if found_visible:
                 margin = (ymax - ymin) * 0.10 if ymax > ymin else 1.0
                 if margin == 0:
@@ -8033,69 +7597,9 @@ class ioliteOptimiser(QWidget):
                 self._set_qcp_range(plot.left(), ymin - margin, ymax + margin)
             else:
                 plot.rescaleAxes()
+
         if replot:
             plot.replot()
-
-    def rescale_to_visible(self, rescale_x=False, rescale_y=False, ax=None, canvas=None, plot_key=None, replot=True):
-        if plot_key is not None or ax is None:
-            pk = plot_key or 'opt'
-            if pk == 'opt' or hasattr(self, f'{pk}_plot'):
-                self._rescale_qcp_plot(rescale_x=rescale_x, rescale_y=rescale_y, plot_key=pk, replot=replot)
-                return
-        if ax is None:
-            return
-        if canvas is None:
-            canvas = getattr(self, 'canvas', None)
-
-        # Determine which settings to use
-        is_spr = (hasattr(self, 'spr_figure') and ax in self.spr_figure.axes)
-        chk_rescale = getattr(self, 'chk_rescale_spr', None) if is_spr else getattr(self, 'chk_rescale', None)
-        
-        # 1. Rescale X to full data range
-        if rescale_x:
-            if is_spr and ax != getattr(self, 'spr_ax_comp', None) and getattr(self, '_spr_default_xlim', None):
-                ax.set_xlim(self._spr_default_xlim)
-            else:
-                ax.relim()
-                ax.autoscale(axis='x', tight=True)
-            # Ensure we don't zoom out too far if there's no data
-            xlim = ax.get_xlim()
-            if xlim[0] == xlim[1]:
-                ax.set_xlim(0, 100)
-        
-        # 2. Rescale Y to visible data only
-        # Force if rescale_y is True, OR if Auto-Rescale checkbox is checked
-        if rescale_y or (chk_rescale and self._get(chk_rescale, 'isChecked')):
-            ymin, ymax = float('inf'), float('-inf')
-            found_visible = False
-            
-            # Lines (Signal)
-            if hasattr(ax, 'get_lines'):
-                for line in ax.get_lines():
-                    if getattr(line, '_exclude_from_rescale', False):
-                        continue
-                    if line.get_visible():
-                        ydata = line.get_ydata()
-                        if ydata is not None and len(ydata) > 0:
-                            y_arr = np.asarray(ydata, dtype=float)
-                            y_valid = y_arr[~np.isnan(y_arr)]
-                            if len(y_valid) > 0:
-                                ymin = min(ymin, np.min(y_valid))
-                                ymax = max(ymax, np.max(y_valid))
-                                found_visible = True
-            
-            # If nothing found, check collections (e.g. hlines markers in SPR)
-            if not found_visible:
-                # Default range if no data
-                ax.relim()
-                ax.autoscale(axis='y', tight=False)
-            else:
-                margin = (ymax - ymin) * 0.1 if ymax > ymin else 1.0 # Increased margin to 10%
-                if margin == 0: margin = 1.0
-                ax.set_ylim(ymin - margin, ymax + margin)
-            
-        if canvas:
-            canvas.draw()
 
     def _on_opt_rescale_toggled(self, checked):
         if checked:
@@ -8137,8 +7641,8 @@ class ioliteOptimiser(QWidget):
             self._block_signals(self.chk_y_zoom_pulse, True)
             self.chk_y_zoom_pulse.setChecked(False)
             self._block_signals(self.chk_y_zoom_pulse, False)
-            if hasattr(self, 'pulse_figure') and self.pulse_figure.axes:
-                self.rescale_to_visible(ax=self.pulse_figure.axes[0], canvas=self.pulse_canvas)
+            self._apply_qcp_pan_zoom_axes(getattr(self, 'pulse_plot', None), False)
+            self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='pulse')
         self.save_persistent_settings()
 
     def _on_pulse_y_zoom_toggled(self, checked):
@@ -8146,6 +7650,7 @@ class ioliteOptimiser(QWidget):
             self._block_signals(self.chk_rescale_pulse, True)
             self.chk_rescale_pulse.setChecked(False)
             self._block_signals(self.chk_rescale_pulse, False)
+        self._apply_qcp_pan_zoom_axes(getattr(self, 'pulse_plot', None), bool(checked))
         self.save_persistent_settings()
 
     def _rebuild_opt_regions(self):
@@ -8233,7 +7738,6 @@ class ioliteOptimiser(QWidget):
 
     def _on_opt_mouse_dblclick(self, ev):
         self.rescale_to_visible(rescale_x=True, rescale_y=True, plot_key='opt')
-
 
     def _update_spr_ext_dash(self):
         el_left = getattr(self, '_spr_ext_left_graph', None)
@@ -8446,715 +7950,8 @@ class ioliteOptimiser(QWidget):
         self._spr_press_pix = None
         self.rescale_to_visible(rescale_x=True, rescale_y=True, plot_key='spr')
 
-
-    def on_zoom(self, event):
-        canvas = event.canvas
-        fig = canvas.figure
-        ax = event.inaxes
-        
-        # 1. Resolve Target AX (Handle scrolling on labels outside data area)
-        if ax is None:
-            for a in fig.axes:
-                bbox = a.get_window_extent()
-                if (bbox.y0 - 50 < event.y < bbox.y1 + 50) and (bbox.x0 - 50 < event.x < bbox.x1 + 50):
-                    ax = a
-                    break
-        
-        if ax is None or ax == getattr(self, 'spr_ax_comp', None): return
-        
-        # 2. Scale factor
-        if event.button == 'up': scale_factor = 0.8 # Zoom IN
-        elif event.button == 'down': scale_factor = 1.25 # Zoom OUT
-        else: return
-        
-        bbox = ax.get_window_extent()
-        
-        # 3. Determine Zoom Region
-        # Over Y-axis label/spine area (Left)
-        over_y_axis = (bbox.y0 <= event.y <= bbox.y1) and (event.x < bbox.x0)
-        # Over X-axis label/spine area (Bottom)
-        over_x_axis = (bbox.x0 <= event.x <= bbox.x1) and (event.y < bbox.y0)
-        # Over the actual plot area
-        over_plot = (bbox.x0 <= event.x <= bbox.x1) and (bbox.y0 <= event.y <= bbox.y1)
-        
-        zoom_x = over_x_axis or over_plot
-        zoom_y = over_y_axis # By default if on Y axis
-        
-        if over_plot:
-            # Check if Y zoom is enabled by UI for central plot area
-            is_spr = (hasattr(self, 'spr_canvas') and canvas == self.spr_canvas)
-            is_pulse = (hasattr(self, 'pulse_canvas') and canvas == self.pulse_canvas)
-            if is_spr: chk_y = getattr(self, 'chk_y_zoom_spr', None)
-            elif is_pulse: chk_y = getattr(self, 'chk_y_zoom_pulse', None)
-            else: chk_y = getattr(self, 'chk_y_zoom', None)
-            
-            if self._get(chk_y, 'isChecked'):
-                zoom_y = True
-        
-        # 4. Apply Zoom
-        if zoom_x:
-            cur_xlim = ax.get_xlim()
-            cur_xrange = (cur_xlim[1] - cur_xlim[0])
-            
-            # Use mouse position if in data area, else convert from pixels
-            if event.xdata is not None:
-                xdata_pivot = event.xdata
-            else:
-                # Convert pixel X to data X even if outside data range (e.g. over labels)
-                try: xdata_pivot = ax.transData.inverted().transform((event.x, event.y))[0]
-                except: xdata_pivot = (cur_xlim[0] + cur_xlim[1]) / 2.0
-            
-            new_width = cur_xrange * scale_factor
-            relx = (cur_xlim[1] - xdata_pivot) / cur_xrange
-            ax.set_xlim([xdata_pivot - new_width * (1-relx), xdata_pivot + new_width * relx])
-            
-        if zoom_y:
-            # Uncheck Auto-Rescale if manual zooming Y
-            is_spr = (hasattr(self, 'spr_canvas') and canvas == self.spr_canvas)
-            is_pulse = (hasattr(self, 'pulse_canvas') and canvas == self.pulse_canvas)
-            rescale_chk = getattr(self, 'chk_rescale_spr', None) if is_spr else (getattr(self, 'chk_rescale_pulse', None) if is_pulse else getattr(self, 'chk_rescale', None))
-            if rescale_chk and self._get(rescale_chk, 'isChecked'):
-                 self._block_signals(rescale_chk, True)
-                 rescale_chk.setChecked(False)
-                 self._block_signals(rescale_chk, False)
-
-            cur_ylim = ax.get_ylim()
-            cur_yrange = (cur_ylim[1] - cur_ylim[0])
-            
-            # Use mouse position if in data area, else convert from pixels
-            if event.ydata is not None:
-                ydata_pivot = event.ydata
-            else:
-                # Convert pixel Y to data Y even if outside data range (e.g. over labels)
-                try: ydata_pivot = ax.transData.inverted().transform((event.x, event.y))[1]
-                except: ydata_pivot = (cur_ylim[0] + cur_ylim[1]) / 2.0
-                
-            new_height = cur_yrange * scale_factor
-            rely = (cur_ylim[1] - ydata_pivot) / cur_yrange
-            ax.set_ylim([ydata_pivot - new_height * (1-rely), ydata_pivot + new_height * rely])
-            
-        canvas.draw()
-
-    @staticmethod
-    def _update_vspan_bounds(span, x0, x1):
-        if span is None:
-            return
-        left, right = min(x0, x1), max(x0, x1)
-        if hasattr(span, 'set_x') and hasattr(span, 'set_width'):
-            span.set_x(left)
-            span.set_width(right - left)
-        elif hasattr(span, 'get_xy') and hasattr(span, 'set_xy'):
-            xy = span.get_xy()
-            if len(xy) >= 4:
-                xy[0, 0] = left
-                xy[1, 0] = left
-                xy[2, 0] = right
-                xy[3, 0] = right
-                if len(xy) >= 5:
-                    xy[4, 0] = left
-                span.set_xy(xy)
-
-    def on_press(self, event):
-        canvas = event.canvas
-        fig = canvas.figure
-        ax = event.inaxes
-        
-        # Resolve Target AX (Handle clicking on labels outside data area)
-        if ax is None:
-            for a in fig.axes:
-                bbox = a.get_window_extent()
-                # Use a buffer for easier clicking
-                if (bbox.y0 - 50 < event.y < bbox.y1 + 50) and (bbox.x0 - 50 < event.x < bbox.x1 + 50):
-                    ax = a
-                    break
-
-        if ax is None or ax == getattr(self, 'spr_ax_comp', None): return
-        
-        if event.dblclick:
-            # RESET VIEW (X and Y)
-            self.rescale_to_visible(rescale_x=True, rescale_y=True, ax=ax, canvas=canvas)
-            return
-            
-        if event.button == 1: # Left Click
-            # REDUNDANT SHIFT DETECTION
-            mod = 0
-            try: mod = QApplication.instance().keyboardModifiers()
-            except: 
-                try: mod = QApplication.keyboardModifiers()
-                except: pass
-            
-            is_shift = bool(mod & Qt.ShiftModifier)
-            if not is_shift:
-                is_shift = str(getattr(event, 'key', '')).lower() in ('shift', 's')
-            
-            bbox = ax.get_window_extent()
-            
-            # Determine Interaction Region
-            # Over Y-axis label/spine area (Left)
-            over_y_axis = (bbox.y0 <= event.y <= bbox.y1) and (event.x < bbox.x0)
-            # Over X-axis label/spine area (Bottom)
-            over_x_axis = (bbox.x0 <= event.x <= bbox.x1) and (event.y < bbox.y0)
-            # Over the actual plot area
-            over_plot = (bbox.x0 <= event.x <= bbox.x1) and (bbox.y0 <= event.y <= bbox.y1)
-            
-            self.press_region = 'y_axis' if over_y_axis else ('x_axis' if over_x_axis else 'plot')
-
-            # 1. Handle Region Edge & Cutoff Line Picking (Opt and SPR Plots)
-            is_opt_canvas = canvas == getattr(self, 'canvas', None)
-            is_spr_canvas = canvas == getattr(self, 'spr_canvas', None)
-            if (is_opt_canvas or is_spr_canvas) and over_plot:
-                xdata = event.xdata
-                ydata = event.ydata
-                if xdata is None or ydata is None:
-                    try:
-                        xdata, ydata = ax.transData.inverted().transform((event.x, event.y))
-                    except Exception:
-                        pass
-
-                xlim = ax.get_xlim()
-                x_span = abs(xlim[1] - xlim[0]) or 1.0
-                threshold = x_span * 0.012
-                t_shift = getattr(self, 't_start', 0)
-                
-                found_edge = None
-                best_norm_dist = 1.0
-
-                if is_opt_canvas and xdata is not None:
-                    candidates = []
-                    if hasattr(self, 'bg_times') and self.bg_times:
-                        candidates.append(('bg_start', self.bg_times[0] - t_shift))
-                        candidates.append(('bg_end', self.bg_times[1] - t_shift))
-                    if hasattr(self, 'sig_times') and self.sig_times:
-                        candidates.append(('sig_start', self.sig_times[0] - t_shift))
-                        candidates.append(('sig_end', self.sig_times[1] - t_shift))
-                    for edge_name, edge_x in candidates:
-                        dx = abs(xdata - edge_x)
-                        if dx < threshold and (dx / x_span) < best_norm_dist:
-                            best_norm_dist = dx / x_span
-                            found_edge = edge_name
-
-                elif is_spr_canvas:
-                    if xdata is not None and self._get(getattr(self, 'chk_spr_bg_sub', None), 'isChecked'):
-                        s_bg = self._get(getattr(self, 'spin_spr_bg_start', None), 'value')
-                        e_bg = self._get(getattr(self, 'spin_spr_bg_end', None), 'value')
-                        if s_bg is not None and e_bg is not None:
-                            for edge_name, edge_x in (('spr_bg_start', s_bg), ('spr_bg_end', e_bg)):
-                                dx = abs(xdata - edge_x)
-                                if dx < threshold and (dx / x_span) < best_norm_dist:
-                                    best_norm_dist = dx / x_span
-                                    found_edge = edge_name
-
-                    if ydata is not None:
-                        ylim = ax.get_ylim()
-                        y_span = abs(ylim[1] - ylim[0]) or 1.0
-                        y_threshold = y_span * 0.02
-                        prom_val = self._get(getattr(self, 'spin_spr_prom', None), 'value')
-                        if prom_val is not None:
-                            dy = abs(ydata - prom_val)
-                            if dy < y_threshold and (dy / y_span) < best_norm_dist:
-                                best_norm_dist = dy / y_span
-                                found_edge = 'spr_cutoff'
-                    
-                if found_edge:
-                    self.dragged_edge = found_edge
-                    self.press_ax = ax
-                    if found_edge == 'spr_cutoff':
-                        if hasattr(self, 'chk_spr_auto_prom'):
-                            self._block_signals(self.chk_spr_auto_prom, True)
-                            self.chk_spr_auto_prom.setChecked(False)
-                            self._block_signals(self.chk_spr_auto_prom, False)
-                            self.spin_spr_prom.setEnabled(True)
-                        curr_iso = self._get(self.cmb_spr_iso, 'currentText')
-                        if curr_iso and hasattr(self, 'spr_channel_auto_prom'):
-                            self.spr_channel_auto_prom[curr_iso] = False
-                    elif found_edge.startswith('spr_'):
-                        if hasattr(self, 'chk_spr_auto_bg'):
-                            self._block_signals(self.chk_spr_auto_bg, True)
-                            self.chk_spr_auto_bg.setChecked(False)
-                            self._block_signals(self.chk_spr_auto_bg, False)
-                            try:
-                                self.spin_spr_bg_start.setEnabled(True)
-                                self.spin_spr_bg_end.setEnabled(True)
-                            except: pass
-                    else:
-                        if hasattr(self, 'chk_auto'):
-                            self._block_signals(self.chk_auto, True)
-                            self.chk_auto.setChecked(False)
-                            self._block_signals(self.chk_auto, False)
-                    return # Edge dragging takes precedence
-            
-            # 2. Initiate Panning (Standard or SPR) - STORE STARTING STATE
-            self.plot_panning = True
-            self.press_x_pix = event.x
-            self.press_y_pix = event.y
-            self.start_xlim = ax.get_xlim()
-            self.start_ylim = ax.get_ylim()
-            self.press_ax = ax
-            # Capture data width for each axis once at start
-            self.start_dx_per_pix = (self.start_xlim[1] - self.start_xlim[0]) / (ax.bbox.width or 1)
-            self.start_dy_per_pix = (self.start_ylim[1] - self.start_ylim[0]) / (ax.bbox.height or 1)
-
-    def on_drag(self, event):
-        # Allow panning/dragging to continue even if mouse moves outside the axis area
-        is_panning = getattr(self, 'plot_panning', False)
-        is_edge_drag = bool(getattr(self, 'dragged_edge', None))
-        
-        if event.inaxes is None and not is_panning and not is_edge_drag:
-            return
-            
-        ax = event.inaxes if event.inaxes else getattr(self, 'press_ax', None)
-        if ax is None: return
-
-        # 1. Handle Edge Dragging (Priority)
-        if self.dragged_edge:
-            if self.dragged_edge == 'spr_cutoff':
-                ydata = event.ydata
-                if ydata is None:
-                    try: ydata = ax.transData.inverted().transform((event.x, event.y))[1]
-                    except: return
-                val = round(max(0.0, float(ydata)), 0)
-                self._block_signals(self.spin_spr_prom, True)
-                self.spin_spr_prom.setValue(val)
-                self._block_signals(self.spin_spr_prom, False)
-
-                curr_iso = self._get(self.cmb_spr_iso, 'currentText')
-                if curr_iso and hasattr(self, 'spr_channel_prominence'):
-                    self.spr_channel_prominence[curr_iso] = val
-                    self.spr_channel_auto_prom[curr_iso] = False
-
-                # Fast visual update of line and floating label during drag
-                if hasattr(self, 'spr_cutoff_line') and self.spr_cutoff_line is not None:
-                    self.spr_cutoff_line.set_ydata([val, val])
-                if hasattr(self, 'spr_cutoff_text') and self.spr_cutoff_text is not None:
-                    self.spr_cutoff_text.xy = (0.01, val)
-                    if val >= 1e9: prom_str = f"{val/1e9:.2f} G"
-                    elif val >= 1e6: prom_str = f"{val/1e6:.2f} M"
-                    elif val >= 1e3: prom_str = f"{val/1e3:.2f} k"
-                    else: prom_str = f"{val:.0f}"
-                    self.spr_cutoff_text.set_text(f"Peak Cutoff: {prom_str}")
-                if getattr(self, 'spr_canvas', None):
-                    self.spr_canvas.draw()
-                return
-
-            # For edge dragging, we need xdata. If it's None, try to compute it from pixels.
-            xdata = event.xdata
-            if xdata is None:
-                try: xdata = ax.transData.inverted().transform((event.x, event.y))[0]
-                except: return
-            
-            val = max(0, xdata)
-            t_shift = getattr(self, 't_start', 0)
-            
-            # Determine which spinbox and which internal times to update
-            sb = None
-            if self.dragged_edge == 'bg_start':
-                sb = self.spin_bg_start
-                self.bg_times = (val + t_shift, self.bg_times[1])
-            elif self.dragged_edge == 'bg_end':
-                sb = self.spin_bg_end
-                self.bg_times = (self.bg_times[0], val + t_shift)
-            elif self.dragged_edge == 'sig_start':
-                sb = self.spin_sig_start
-                self.sig_times = (val + t_shift, self.sig_times[1])
-            elif self.dragged_edge == 'sig_end':
-                sb = self.spin_sig_end
-                self.sig_times = (self.sig_times[0], val + t_shift)
-            elif self.dragged_edge == 'spr_bg_start':
-                sb = self.spin_spr_bg_start
-            elif self.dragged_edge == 'spr_bg_end':
-                sb = self.spin_spr_bg_end
-                
-            if sb:
-                self._block_signals(sb, True)
-                sb.setValue(val)
-                self._block_signals(sb, False)
-            
-            # Fast in-place visual update of region spans during drag
-            if self.dragged_edge.startswith('spr_'):
-                s_bg = self._get(self.spin_spr_bg_start, 'value')
-                e_bg = self._get(self.spin_spr_bg_end, 'value')
-                if s_bg is not None and e_bg is not None:
-                    self._update_vspan_bounds(getattr(self, 'spr_bg_span', None), s_bg, e_bg)
-                if getattr(self, 'spr_canvas', None):
-                    self.spr_canvas.draw()
-            else:
-                if self.dragged_edge in ('bg_start', 'bg_end') and self.bg_times:
-                    self._update_vspan_bounds(
-                        getattr(self, 'opt_bg_span', None),
-                        self.bg_times[0] - t_shift,
-                        self.bg_times[1] - t_shift
-                    )
-                elif self.dragged_edge in ('sig_start', 'sig_end') and self.sig_times:
-                    self._update_vspan_bounds(
-                        getattr(self, 'opt_sig_span', None),
-                        self.sig_times[0] - t_shift,
-                        self.sig_times[1] - t_shift
-                    )
-                if getattr(self, 'canvas', None):
-                    self.canvas.draw()
-            return
-
-        # 2. Handle Panning (Fixed-reference for maximum stability)
-        if self.plot_panning and hasattr(self, 'press_x_pix') and hasattr(self, 'press_ax'):
-            ax = self.press_ax
-            canvas = event.canvas
-            if ax == getattr(self, 'spr_ax_comp', None): return
-            
-            # Calculate pixel displacement from START
-            dx_pix = event.x - self.press_x_pix
-            dy_pix = event.y - self.press_y_pix
-            
-            # Convert pixel displacement to data units using scaling factor from START
-            dx_data = dx_pix * getattr(self, 'start_dx_per_pix', 0)
-            dy_data = dy_pix * getattr(self, 'start_dy_per_pix', 0)
-            
-            region = getattr(self, 'press_region', 'plot')
-            
-            # Handle X-Panning
-            if region in ('plot', 'x_axis'):
-                if hasattr(self, 'start_xlim'):
-                    ax.set_xlim(self.start_xlim[0] - dx_data, self.start_xlim[1] - dx_data)
-            
-            # Handle Y-Panning
-            is_spr = (hasattr(self, 'spr_canvas') and canvas == self.spr_canvas)
-            is_pulse = (hasattr(self, 'pulse_canvas') and canvas == self.pulse_canvas)
-            
-            if is_spr: chk_y = getattr(self, 'chk_y_zoom_spr', None)
-            elif is_pulse: chk_y = getattr(self, 'chk_y_zoom_pulse', None)
-            else: chk_y = getattr(self, 'chk_y_zoom', None)
-            
-            # Pan Y if: 1. Region is Y-axis OR 2. Region is plot AND checkbox is checked
-            pan_y = (region == 'y_axis') or (region == 'plot' and self._get(chk_y, 'isChecked'))
-            
-            if pan_y and hasattr(self, 'start_ylim'):
-                # Uncheck Auto-Rescale if manual panning Y
-                rescale_chk = getattr(self, 'chk_rescale_spr', None) if is_spr else (getattr(self, 'chk_rescale_pulse', None) if is_pulse else getattr(self, 'chk_rescale', None))
-                if rescale_chk and self._get(rescale_chk, 'isChecked'):
-                     self._block_signals(rescale_chk, True)
-                     rescale_chk.setChecked(False)
-                     self._block_signals(rescale_chk, False)
-                ax.set_ylim(self.start_ylim[0] - dy_data, self.start_ylim[1] - dy_data)
-
-            canvas.draw()
-            return
-
-        # 3. Hover Cursor Feedback
-        is_opt_canvas = event.canvas == getattr(self, 'canvas', None)
-        is_spr_canvas = event.canvas == getattr(self, 'spr_canvas', None)
-        if (is_opt_canvas or is_spr_canvas) and event.inaxes and event.inaxes != getattr(self, 'spr_ax_comp', None):
-            xlim = event.inaxes.get_xlim()
-            x_span = abs(xlim[1] - xlim[0]) or 1.0
-            threshold = x_span * 0.012
-            t_shift = getattr(self, 't_start', 0)
-            
-            near_edge = False
-            near_cutoff = False
-            best_edge_norm = 1.0
-
-            if event.xdata is not None:
-                if is_opt_canvas:
-                    for times in [self.bg_times, self.sig_times]:
-                        if times:
-                            for edge_x in (times[0] - t_shift, times[1] - t_shift):
-                                dx = abs(event.xdata - edge_x)
-                                if dx < threshold and (dx / x_span) < best_edge_norm:
-                                    best_edge_norm = dx / x_span
-                                    near_edge = True
-                elif is_spr_canvas:
-                    if self._get(getattr(self, 'chk_spr_bg_sub', None), 'isChecked'):
-                        s_bg = self._get(getattr(self, 'spin_spr_bg_start', None), 'value')
-                        e_bg = self._get(getattr(self, 'spin_spr_bg_end', None), 'value')
-                        if s_bg is not None and e_bg is not None:
-                            for edge_x in (s_bg, e_bg):
-                                dx = abs(event.xdata - edge_x)
-                                if dx < threshold and (dx / x_span) < best_edge_norm:
-                                    best_edge_norm = dx / x_span
-                                    near_edge = True
-
-            if is_spr_canvas and event.ydata is not None:
-                ylim = event.inaxes.get_ylim()
-                y_span = abs(ylim[1] - ylim[0]) or 1.0
-                y_threshold = y_span * 0.02
-                prom_val = self._get(getattr(self, 'spin_spr_prom', None), 'value')
-                if prom_val is not None:
-                    dy = abs(event.ydata - prom_val)
-                    if dy < y_threshold and (dy / y_span) < best_edge_norm:
-                        near_cutoff = True
-                        near_edge = False
-            
-            if near_cutoff:
-                event.canvas.setCursor(Qt.SizeVerCursor)
-            elif near_edge:
-                event.canvas.setCursor(Qt.SizeHorCursor)
-            else:
-                event.canvas.setCursor(Qt.ArrowCursor)
-        elif event.canvas:
-            event.canvas.setCursor(Qt.ArrowCursor)
-        else:
-            if getattr(event, 'canvas', None):
-                event.canvas.setCursor(Qt.ArrowCursor)
-
-    def on_release(self, event):
-        was_dragging = self.dragged_edge is not None
-        edged = self.dragged_edge
-        self.plot_panning = False
-        self.press_x_pix = None
-        self.press_y_pix = None
-        self.dragged_edge = None
-        if event.canvas:
-            event.canvas.setCursor(Qt.ArrowCursor)
-            
-        if was_dragging:
-            if edged and edged.startswith('spr_'):
-                if edged in ('spr_bg_start', 'spr_bg_end'):
-                    s_bg = self._get(self.spin_spr_bg_start, 'value')
-                    e_bg = self._get(self.spin_spr_bg_end, 'value')
-                    if s_bg is not None and e_bg is not None and s_bg > e_bg:
-                        self._block_signals(self.spin_spr_bg_start, True)
-                        self._block_signals(self.spin_spr_bg_end, True)
-                        self.spin_spr_bg_start.setValue(e_bg)
-                        self.spin_spr_bg_end.setValue(s_bg)
-                        self._block_signals(self.spin_spr_bg_start, False)
-                        self._block_signals(self.spin_spr_bg_end, False)
-                self.run_spr_analysis(rescale=False, force_refresh=True)
-            else:
-                # Capture limits to prevent rescale on release
-                ax = getattr(event, 'inaxes', None)
-                if ax is None and hasattr(self, 'figure') and len(self.figure.axes) > 0:
-                    ax = self.figure.axes[0]
-                if ax:
-                    self._opt_axis_limits = (ax.get_xlim(), ax.get_ylim())
-                # Trigger final optimization and sync
-                self.on_region_edited()
-
-    def on_pick(self, event):
-        try:
-            artist = event.artist
-            mouse = event.mouseevent
-            # IGNORE SCROLL WHEEL EVENTS (Zooming should take precedence)
-            if mouse.button in ('up', 'down'):
-                return
-            
-            canvas = mouse.canvas
-            if canvas is None: return
-
-            # 1. Identify context (Main, SPR, or Pulse Train Simulator)
-            is_spr = (hasattr(self, 'spr_canvas') and canvas == self.spr_canvas)
-            is_pulse = (hasattr(self, 'pulse_canvas') and canvas == self.pulse_canvas)
-            
-            if is_spr:
-                fig = getattr(self, 'spr_figure', None)
-                l_frame = getattr(self, 'spr_legend_frame', None)
-                l_map = getattr(self, 'spr_map_legend_to_line', {})
-                l_chk_rescale = getattr(self, 'chk_rescale_spr', None)
-            elif is_pulse:
-                fig = getattr(self, 'pulse_figure', None)
-                l_frame = getattr(self, 'pulse_legend_frame', None)
-                l_map = getattr(self, 'pulse_map_legend_to_line', {})
-                l_chk_rescale = getattr(self, 'chk_rescale_pulse', None)
-            else:
-                fig = getattr(self, 'figure', None)
-                l_frame = getattr(self, 'legend_frame', None)
-                l_map = getattr(self, 'map_legend_to_line', {})
-                l_chk_rescale = getattr(self, 'chk_rescale', None)
-                
-            if fig is None or not fig.axes: return
-            
-            ax = fig.axes[0]
-
-            # Helper to get all artists (lines + collections)
-            all_artists = list(ax.lines) + list(ax.collections)
-
-            # 2. Restore All (Double click on Legend Background/Frame)
-            if l_frame is not None and artist == l_frame:
-                if mouse.dblclick:
-                    # Check if we hit an item anyway (prevents overriding the Isolate action)
-                    hit_item = False
-                    for item in l_map.keys():
-                        if item.contains(mouse)[0]:
-                            hit_item = True
-                            break
-                    
-                    if not hit_item:
-                        for art in all_artists:
-                            art.set_visible(True)
-                        for item in l_map.keys():
-                            item.set_alpha(1.0)
-                            # Force visual refresh by toggling visibility
-                            item.set_visible(False)
-                            item.set_visible(True)
-                        if is_pulse:
-                            if hasattr(self, 'pulse_hidden_channels'):
-                                self.pulse_hidden_channels.clear()
-                        if l_chk_rescale and self._get(l_chk_rescale, 'isChecked'):
-                            self.rescale_to_visible(ax=ax, canvas=canvas)
-                        canvas.draw()
-                return
-
-            # 3. Peak Picking (SPR exclusion)
-            if is_spr and hasattr(self, 'spr_peak_label_map') and artist in self.spr_peak_label_map:
-                p_idx = self.spr_peak_label_map[artist]
-                iso = self._get(self.cmb_spr_iso, 'currentText')
-                if iso not in self.spr_excluded_peaks:
-                    self.spr_excluded_peaks[iso] = set()
-                
-                if p_idx in self.spr_excluded_peaks[iso]:
-                    self.spr_excluded_peaks[iso].remove(p_idx)
-                else:
-                    self.spr_excluded_peaks[iso].add(p_idx)
-                
-                # Refresh analysis to update UI/Stats (prevent jump)
-                self.run_spr_analysis(rescale=False)
-                return
-
-            # 4. Handle Legend Item (Line or Text)
-            if artist not in l_map:
-                return
-            
-            target_obj, is_hidable = l_map[artist]
-            
-            # Debounce: If this is the same mouse event and same target as last time, ignore it.
-            # (Happens when clicking handle and text simultaneously)
-            last_event = getattr(self, '_last_pick_mouse_event', None)
-            last_target = getattr(self, '_last_pick_target', None)
-            
-            # Check for object identity equality of the mouse event (robust enough for mpl events)
-            if last_event == mouse and last_target == target_obj:
-                return
-            
-            self._last_pick_mouse_event = mouse
-            self._last_pick_target = target_obj
-            
-            target_list = target_obj if isinstance(target_obj, list) else [target_obj]
-
-            # Check if this is a potential double-click (second click on same target within timer window)
-            pending = getattr(self, '_pending_legend_click', None)
-            if pending is not None:
-                pending_target = pending[1]
-                # If same target, this is a double-click - execute ISOLATE
-                if set(pending_target) == set(target_list):
-                    self._legend_click_timer.stop()
-                    self._pending_legend_click = None
-                    self._execute_legend_isolate(target_list, l_map, canvas, ax, l_chk_rescale)
-                    return
-            
-            # Not a double-click (yet) - start timer for single-click
-            if not is_hidable:
-                return  # Static items cannot be toggled
-            
-            self._pending_legend_click = (target_obj, target_list, canvas, ax, l_map, l_chk_rescale, is_hidable)
-            self._legend_click_timer.start()
-            return  # Don't process immediately, wait for timer
-
-        except Exception as e:
-            IoLog.error(f"Pick Error: {e}")
-
-    def _execute_legend_single_click(self):
-        """Execute toggle visibility for a single legend click (timer fired, no double-click)."""
-        try:
-            if self._pending_legend_click is None:
-                return
-            
-            target_obj, target_list, canvas, ax, l_map, l_chk_rescale, is_hidable = self._pending_legend_click
-            self._pending_legend_click = None
-            
-            if not is_hidable:
-                return
-            
-            # TOGGLE visibility
-            new_vis = not target_list[0].get_visible()
-            for t in target_list:
-                t.set_visible(new_vis)
-            
-            # If we toggle a pulse simulator line, update self.pulse_hidden_channels
-            is_pulse = (hasattr(self, 'pulse_canvas') and canvas == self.pulse_canvas)
-            if is_pulse:
-                if not hasattr(self, 'pulse_hidden_channels'):
-                    self.pulse_hidden_channels = set()
-                for line in target_list:
-                    label = line.get_label()
-                    if new_vis:
-                        self.pulse_hidden_channels.discard(label)
-                    else:
-                        self.pulse_hidden_channels.add(label)
-            
-            # Sync alpha for all legend artists mapping to THIS underlying line
-            alpha = 1.0 if new_vis else 0.2
-            for m_artist, m_spec in l_map.items():
-                m_obj = m_spec[0]
-                m_targets = m_obj if isinstance(m_obj, list) else [m_obj]
-                if set(m_targets) == set(target_list):
-                    m_artist.set_alpha(alpha)
-                    # Force visual refresh by toggling visibility
-                    m_artist.set_visible(False)
-                    m_artist.set_visible(True)
-            
-            # Repaint and rescale
-            if l_chk_rescale and self._get(l_chk_rescale, 'isChecked'):
-                self.rescale_to_visible(ax=ax, canvas=canvas)
-            
-            canvas.draw()
-            canvas.flush_events()
-            if hasattr(canvas, 'repaint'):
-                canvas.repaint()
-                
-        except Exception as e:
-            IoLog.error(f"Legend Single Click Error: {e}")
-
-    def _execute_legend_isolate(self, target_list, l_map, canvas, ax, l_chk_rescale):
-        """Execute isolate (show only this channel) for a double-click."""
-        try:
-            # Collect lines in l_map to manage only legend-controlled lines
-            manageable_hidable = []
-            manageable_static = []
-            for m_artist, m_spec in l_map.items():
-                m_obj, m_hidable = m_spec
-                m_targets = m_obj if isinstance(m_obj, list) else [m_obj]
-                for t in m_targets:
-                    if m_hidable:
-                        if t not in manageable_hidable: manageable_hidable.append(t)
-                    else:
-                        if t not in manageable_static: manageable_static.append(t)
-            
-            # Apply Visibility
-            for line in manageable_hidable:
-                line.set_visible(line in target_list)
-            for line in manageable_static:
-                line.set_visible(True)
-            
-            # If we isolate a pulse simulator line, update self.pulse_hidden_channels
-            is_pulse = (hasattr(self, 'pulse_canvas') and canvas == self.pulse_canvas)
-            if is_pulse:
-                if not hasattr(self, 'pulse_hidden_channels'):
-                    self.pulse_hidden_channels = set()
-                for line in manageable_hidable:
-                    label = line.get_label()
-                    if line in target_list:
-                        self.pulse_hidden_channels.discard(label)
-                    else:
-                        self.pulse_hidden_channels.add(label)
-
-            # Sync Legend Alphas
-            for m_artist, m_spec in l_map.items():
-                m_obj, m_hidable = m_spec
-                m_targets = m_obj if isinstance(m_obj, list) else [m_obj]
-                is_active = any(t.get_visible() for t in m_targets)
-                m_artist.set_alpha(1.0 if is_active else 0.2)
-                # Force visual refresh by toggling visibility
-                m_artist.set_visible(False)
-                m_artist.set_visible(True)
-            
-            # Repaint and rescale
-            if l_chk_rescale and self._get(l_chk_rescale, 'isChecked'):
-                self.rescale_to_visible(ax=ax, canvas=canvas)
-            
-            canvas.draw()
-            canvas.flush_events()
-            if hasattr(canvas, 'repaint'):
-                canvas.repaint()
-                
-        except Exception as e:
-            IoLog.error(f"Legend Isolate Error: {e}")
+    def _on_pulse_mouse_dblclick(self, ev):
+        self.update_pulse_plot(preserve_zoom=False)
 
     def update_plot(self, df=None, preserve_zoom=False, preserve_x_only=False):
         try:
@@ -10673,7 +9470,7 @@ class ioliteOptimiser(QWidget):
         self.chk_show_bg = QCheckBox("Show Background")
         self.chk_show_bg.setChecked(True)
         self.chk_show_bg.toggled.connect(lambda: self.update_pulse_plot(preserve_zoom=False))
-        
+
         h_ctrl.addWidget(QLabel("Theme:"))
         h_ctrl.addWidget(self.combo_theme_pulse)
         h_ctrl.addWidget(self.chk_norm_pulse)
@@ -10684,17 +9481,31 @@ class ioliteOptimiser(QWidget):
         
         right_layout.addLayout(h_ctrl)
         
-        # Canvas
-        self.pulse_figure = Figure(figsize=(5, 4), dpi=100)
-        self.pulse_canvas = FigureCanvas(self.pulse_figure)
-        self.pulse_canvas.mpl_connect('resize_event', self._on_plot_resize)
-        self.pulse_canvas.mpl_connect('scroll_event', self.on_zoom)
-        self.pulse_canvas.mpl_connect('button_press_event', self.on_press)
-        self.pulse_canvas.mpl_connect('button_release_event', self.on_release)
-        self.pulse_canvas.mpl_connect('motion_notify_event', self.on_drag)
-        self.pulse_canvas.mpl_connect('pick_event', self.on_pick)
-        
-        right_layout.addWidget(self.pulse_canvas, 1) # Set stretch to 1 to give plot more space
+        self.pulse_plot_container = QWidget()
+        pulse_vbox = QVBoxLayout(self.pulse_plot_container)
+        pulse_vbox.setContentsMargins(0, 0, 0, 0)
+        pulse_vbox.setSpacing(0)
+        self.pulse_legend_bar = WrappingLegendBar(self.pulse_plot_container)
+        self.pulse_plot = IolitePlot()
+        self.pulse_plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        pulse_vbox.addWidget(self.pulse_legend_bar)
+        pulse_vbox.addWidget(self.pulse_plot, 1)
+
+        pulse_theme = self._get_plot_theme()
+        self.pulse_plot_container.setStyleSheet(f"background-color: {pulse_theme['bg_hex']};")
+        self._style_qcp_plot(
+            self.pulse_plot, "Time (s)", "Intensity", pulse_theme,
+            show_y_grid=True,
+            allow_y_pan_zoom=bool(self._get(self.chk_y_zoom_pulse, 'isChecked'))
+        )
+        self.pulse_plot.mouseDoubleClick.connect(self._on_pulse_mouse_dblclick)
+
+        try:
+            self.pulse_plot.bottom().rangeChanged.connect(lambda *_: self._on_plot_x_range_changed('pulse'))
+        except Exception:
+            pass
+
+        right_layout.addWidget(self.pulse_plot_container, 1) # Set stretch to 1 to give plot more space
         
         # RSD Stats Table
         self.lbl_pulse_table_title = QLabel("<b>Pulse Simulation Stability (Signal Area ± 1s crop)</b>")
@@ -10992,193 +9803,188 @@ class ioliteOptimiser(QWidget):
         if not hasattr(self, 'pulse_results') or not self.pulse_results: 
              IoLog.warning("iolite Optimiser: No pulse_results to plot")
              return
+        if not hasattr(self, 'pulse_plot') or self.pulse_plot is None:
+            return
         
         try:
-            # Theme Handling
-            bg_color = plt.rcParams['figure.facecolor']
-            fg_color = plt.rcParams['axes.labelcolor']
-            ax_color = plt.rcParams['axes.facecolor']
-            
-            self.pulse_figure.clear()
-            self.pulse_figure.patch.set_facecolor(bg_color)
-            
-            ax = self.pulse_figure.add_subplot(111)
-            ax.set_facecolor(ax_color)
-            
-            norm = self.chk_norm_pulse.isChecked()
-            
-            # Setup Color Cycler
-            # Use a qualitative map like tab10
-            prop_cycle = plt.rcParams['axes.prop_cycle']
-            colors = prop_cycle.by_key()['color']
-            
-            # Plot loop
-            # 1. Plot Theoretical (Using first available, as they are identical)
-            # Just extract one theo_df
-            first_iso = next(iter(self.pulse_results))
-            theo_df, _ = self.pulse_results[first_iso]
-            
-            t_theo = theo_df['Time'].values
-            y_theo = theo_df['Intensity'].values
-            
-            # 2. Calc Global Max first (needed for scaling Theo)
-            all_intensities = []
-            for _, (_, df) in self.pulse_results.items():
-                all_intensities.extend(df['Intensity'].values)
-            
-            global_max_meas = 1.0
-            if all_intensities:
-                global_max_meas = np.max(all_intensities)
-            if global_max_meas <= 0: global_max_meas = 1.0
-            
-            own_theo_max = np.max(y_theo) if len(y_theo) > 0 else 1.0
-            if own_theo_max <= 0: own_theo_max = 1.0
+            old_xlim, old_ylim = None, None
+            if preserve_zoom:
+                old_xlim = self._get_qcp_range(self.pulse_plot.bottom())
+                old_ylim = self._get_qcp_range(self.pulse_plot.left())
 
-            # --- CROP LOGIC ---
-            show_bg = self.chk_show_bg.isChecked()
-            bg_s = self.spin_pulse_bg.value
-            sig_s = self.spin_pulse_sig.value
-            t_min_crop = bg_s + 5.0
-            t_max_crop = bg_s + sig_s - 5.0
+            pulse_cont = getattr(self, 'pulse_plot_container', None)
+            if pulse_cont is not None:
+                pulse_cont.setUpdatesEnabled(False)
+            try:
+                theme = self._get_plot_theme()
+                self._set_container_bg(pulse_cont, theme['bg_hex'])
 
-            if not show_bg:
-                # Normalise to max within signal window for overlay
-                mask_theo = (t_theo >= t_min_crop) & (t_theo <= t_max_crop)
-                theo_sig_max = np.max(y_theo[mask_theo]) if any(mask_theo) else own_theo_max
-                y_theo = y_theo / (theo_sig_max if theo_sig_max > 0 else 1)
-            elif norm:
-                y_theo = y_theo / own_theo_max
-            else:
-                # If raw, normalize Theo to 1, then scale to match data max so it is visible
-                y_theo = (y_theo / own_theo_max) * global_max_meas
+                self.pulse_plot.clearPlottables()
+                self.pulse_plot.clearItems()
+                self._pulse_plot_series = []
 
-            # Plot Theoretical once (Faint background)
-            line_theo = ax.plot(t_theo, y_theo, label="Theoretical (Pulse Stream)", color='gray', alpha=0.3, lw=1)[0]
-            if hasattr(self, 'pulse_hidden_channels') and "Theoretical (Pulse Stream)" in self.pulse_hidden_channels:
-                line_theo.set_visible(False)
-            
-            # 3. Plot Measured for each channel
+                norm = bool(self._get(self.chk_norm_pulse, 'isChecked'))
+                show_bg = bool(self._get(self.chk_show_bg, 'isChecked'))
 
-            for idx, (iso, (_, meas_df)) in enumerate(self.pulse_results.items()):
+                if not hasattr(self, 'pulse_hidden_channels'):
+                    self.pulse_hidden_channels = set()
 
-                t_meas = meas_df['Time'].values
-                y_meas = meas_df['Intensity'].values
-                
+                colors = [
+                    "#4ea8de" if theme['is_dark'] else "#1f77b4",
+                    "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
+                    "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
+                ]
+
+                # 1. Extract Theoretical (Using first available, as they are identical)
+                first_iso = next(iter(self.pulse_results))
+                theo_df, _ = self.pulse_results[first_iso]
+
+                t_theo = np.asarray(theo_df['Time'].values, dtype=float)
+                y_theo = np.asarray(theo_df['Intensity'].values, dtype=float)
+
+                # 2. Calc Global Max first (needed for scaling Theo)
+                all_intensities = []
+                for _, (_, df) in self.pulse_results.items():
+                    all_intensities.extend(df['Intensity'].values)
+
+                global_max_meas = float(np.max(all_intensities)) if all_intensities else 1.0
+                if global_max_meas <= 0:
+                    global_max_meas = 1.0
+
+                own_theo_max = float(np.max(y_theo)) if len(y_theo) > 0 else 1.0
+                if own_theo_max <= 0:
+                    own_theo_max = 1.0
+
+                bg_s = float(self._get(self.spin_pulse_bg, 'value') or 0.0)
+                sig_s = float(self._get(self.spin_pulse_sig, 'value') or 0.0)
+                t_min_crop = bg_s + 5.0
+                t_max_crop = bg_s + sig_s - 5.0
+
                 if not show_bg:
-                    # LOCAL NORM in signal window for shape comparison (overlay)
-                    mask_meas = (t_meas >= t_min_crop) & (t_meas <= t_max_crop)
-                    meas_sig_max = np.nanmax(y_meas[mask_meas]) if any(mask_meas) else (np.max(y_meas) if len(y_meas)>0 else 1)
-                    y_meas = y_meas / (meas_sig_max if meas_sig_max > 0 else 1)
+                    mask_theo = (t_theo >= t_min_crop) & (t_theo <= t_max_crop)
+                    theo_sig_max = float(np.max(y_theo[mask_theo])) if np.any(mask_theo) else own_theo_max
+                    theo_scale_factor = 1.0 / (theo_sig_max if theo_sig_max > 0 else 1.0)
                 elif norm:
-                    # Normalize against OWN max so shapes can be compared visually
-                    own_max = np.max(y_meas) if len(y_meas) > 0 else 1
-                    if own_max > 0:
-                        y_meas = y_meas / own_max
-                
-                color = colors[idx % len(colors)]
-                
-                # Plot Measured (Connected Lines with Markers)
-                # Now that m_times are aligned to cycle, we can just plot them directly.
-                
-                line_meas = ax.plot(t_meas, y_meas, label=f"{iso}", color=color, marker='o', markersize=4, lw=2)[0]
-                if hasattr(self, 'pulse_hidden_channels') and iso in self.pulse_hidden_channels:
-                    line_meas.set_visible(False)
-            
-            ax.set_xlabel("Time (s)", color=fg_color)
-            if not show_bg:
-                t_low = t_min_crop - 2.5
-                t_high = t_max_crop + 2.5
-                ax.set_xlim(t_low, t_high)
-                
-                # --- DYNAMIC Y-SCALING to fill 90% ---
-                # Determine min/max based ONLY on the stable measured signal plateau [t_min_crop, t_max_crop]
-                # We EXCLUDE the theoretical trace here because it pulses down to 0, which would 
-                # prevent the zoom from focusing on the measurement stability/shape.
-                all_signal_plateau_y = []
-                
-                # Measured (normalized to 1.0 locally)
-                for iso, (_, m_df) in self.pulse_results.items():
-                    tm = m_df['Time'].values
-                    ym = m_df['Intensity'].values
-                    
-                    # Local max for this isotope (in stable region)
-                    mask_m_stable = (tm >= t_min_crop) & (tm <= t_max_crop)
-                    if not any(mask_m_stable): continue
-                    
-                    m_max = np.nanmax(ym[mask_m_stable])
-                    if m_max <= 0: m_max = 1.0
-                    
-                    all_signal_plateau_y.extend(ym[mask_m_stable] / m_max)
-                
-                if all_signal_plateau_y:
-                    y_min_data = np.nanmin(all_signal_plateau_y)
-                    y_max_data = np.nanmax(all_signal_plateau_y) 
-                    
-                    data_range = y_max_data - y_min_data
-                    if data_range <= 0: data_range = 0.001
-                    
-                    H = data_range / 0.9
-                    
-                    y_top = y_max_data + 0.05 * H
-                    y_bottom = y_top - H
-                    
-                    ax.autoscale(False)
-                    ax.set_ylim(y_bottom, y_top)
+                    theo_scale_factor = 1.0 / own_theo_max
+                else:
+                    theo_scale_factor = global_max_meas / own_theo_max
+                y_theo = y_theo * theo_scale_factor
 
-                ax.set_ylabel("Normalised Intensity (Signal Overlay)", color=fg_color)
-            else:
-                ax.set_ylabel("Normalised Intensity" if norm else "Intensity", color=fg_color)
-            
-            handles, labels = ax.get_legend_handles_labels()
+                y_label = "Normalised Intensity (Signal Overlay)" if not show_bg else ("Normalised Intensity" if norm else "Intensity")
+                self._style_qcp_plot(
+                    self.pulse_plot, "Time (s)", y_label, theme,
+                    show_y_grid=True,
+                    allow_y_pan_zoom=bool(self._get(self.chk_y_zoom_pulse, 'isChecked'))
+                )
 
-            # Dynamic row-aware top padding calculation
-            n_items = len(handles)
-            if n_items > 0:
-                ncols = min(10, n_items)
-                nrows = math.ceil(n_items / ncols)
-                self.last_pulse_rows = nrows
-                self._on_plot_resize(type('obj', (object,), {'canvas': self.pulse_canvas}))
+                # Plot Theoretical once (Faint background)
+                theo_col = QColor(150, 150, 150, 95)
+                g_theo = self.pulse_plot.addGraph()
+                g_theo.setName("Theoretical (Pulse Stream)")
+                g_theo.setData(t_theo, y_theo)
+                self._style_qcp_graph(g_theo, theo_col, lw=1.0)
+                self._set_graph_visible(g_theo, "Theoretical (Pulse Stream)" not in self.pulse_hidden_channels)
+                self._pulse_plot_series.append((g_theo, t_theo, y_theo, False))
 
-            # Legend with interactivity
-            import matplotlib.transforms as mtransforms
-            leg = ax.legend(handles, labels, loc='lower center', 
-                            bbox_to_anchor=(0.5, 1.0), 
-                            bbox_transform=mtransforms.blended_transform_factory(ax.figure.transFigure, ax.transAxes),
-                            borderaxespad=0.5, ncol=min(10, len(handles)), frameon=True, fontsize='small',
-                            handlelength=1.5, handletextpad=0.7, columnspacing=1.5)
-            
-            leg.get_frame().set_alpha(0.0) # Transparent frame
-            leg.get_frame().set_picker(5)
-            self.pulse_legend_frame = leg.get_frame()
-            
-            self.pulse_map_legend_to_line = {}
-            for legline, legtext, handle in zip(leg.get_lines(), leg.get_texts(), handles):
-                legline.set_picker(5)
-                legtext.set_picker(5)
-                self.pulse_map_legend_to_line[legline] = (handle, True)
-                self.pulse_map_legend_to_line[legtext] = (handle, True)
-                # Sync label colour and initial transparency based on visibility
-                legtext.set_color(fg_color)
-                if not handle.get_visible():
-                    legline.set_alpha(0.2)
-                    legtext.set_alpha(0.2)
+                legend_entries = [{
+                    'label': "Theoretical (Pulse Stream)",
+                    'colour': "#888888",
+                    'icon_style': 'line',
+                    'graphs': [g_theo],
+                    'hidable': True,
+                }]
 
-            
-            ax.tick_params(colors=fg_color)
-            for spine in ax.spines.values():
-                spine.set_edgecolor(fg_color)
-            
-            # Use EngFormatter for non-normalized
-            if not norm:
-                 ax.yaxis.set_major_formatter(EngFormatter(sep=" "))
-            
-            if self.chk_rescale_pulse.isChecked() and not preserve_zoom and show_bg:
-                 self.rescale_to_visible(ax=ax, canvas=None)
-            elif preserve_zoom:
-                 pass 
-                 
-            self._update_smart_margins(self.pulse_canvas)
-            self.pulse_canvas.draw()
+                # 3. Plot Measured / Integration Window Overlays for each channel
+                for idx, (iso, (_, meas_df)) in enumerate(self.pulse_results.items()):
+                    t_meas = np.asarray(meas_df['Time'].values, dtype=float)
+                    y_meas = np.asarray(meas_df['Intensity'].values, dtype=float)
+                    col_hex = colors[idx % len(colors)]
+                    ch_vis = (iso not in self.pulse_hidden_channels)
+                    ch_graphs = []
+
+
+                    if not show_bg:
+                        mask_meas = (t_meas >= t_min_crop) & (t_meas <= t_max_crop)
+                        meas_sig_max = float(np.nanmax(y_meas[mask_meas])) if np.any(mask_meas) else (float(np.max(y_meas)) if len(y_meas) > 0 else 1.0)
+                        y_meas = y_meas / (meas_sig_max if meas_sig_max > 0 else 1.0)
+                    elif norm:
+                        own_max = float(np.max(y_meas)) if len(y_meas) > 0 else 1.0
+                        if own_max > 0:
+                            y_meas = y_meas / own_max
+
+                    g_meas = self.pulse_plot.addGraph()
+                    g_meas.setName(f"{iso}")
+                    g_meas.setData(t_meas, y_meas)
+                    self._style_qcp_graph(g_meas, col_hex, lw=2.0, scatter_shape="ssDisc", scatter_size=5)
+                    self._set_graph_visible(g_meas, ch_vis)
+                    self._pulse_plot_series.append((g_meas, t_meas, y_meas, False))
+                    ch_graphs.append(g_meas)
+
+                    legend_entries.append({
+                        'label': f"{iso}",
+                        'colour': col_hex,
+                        'icon_style': 'line_dot',
+                        'graphs': ch_graphs,
+                        'hidable': True,
+                    })
+
+                self._wire_legend_bar(
+                    self.pulse_legend_bar, legend_entries, self.pulse_plot, 'pulse',
+                    getattr(self, 'chk_rescale_pulse', None),
+                    hidden_set=self.pulse_hidden_channels
+                )
+
+                # Apply axis limits / scaling
+                if preserve_zoom and old_xlim is not None and old_ylim is not None:
+                    self._range_guard.add('pulse')
+                    try:
+                        self._set_qcp_range(self.pulse_plot.bottom(), old_xlim[0], old_xlim[1])
+                        self._set_qcp_range(self.pulse_plot.left(), old_ylim[0], old_ylim[1])
+                    finally:
+                        self._range_guard.discard('pulse')
+                elif not show_bg:
+                    t_low = t_min_crop - 2.5
+                    t_high = t_max_crop + 2.5
+                    self._range_guard.add('pulse')
+                    try:
+                        self._set_qcp_range(self.pulse_plot.bottom(), t_low, t_high)
+                    finally:
+                        self._range_guard.discard('pulse')
+
+                    all_signal_plateau_y = []
+                    for iso, (_, m_df) in self.pulse_results.items():
+                        tm = m_df['Time'].values
+                        ym = m_df['Intensity'].values
+                        mask_m_stable = (tm >= t_min_crop) & (tm <= t_max_crop)
+                        if not np.any(mask_m_stable):
+                            continue
+                        m_max = np.nanmax(ym[mask_m_stable])
+                        if m_max <= 0:
+                            m_max = 1.0
+                        all_signal_plateau_y.extend(ym[mask_m_stable] / m_max)
+
+                    if all_signal_plateau_y:
+                        y_min_data = float(np.nanmin(all_signal_plateau_y))
+                        y_max_data = float(np.nanmax(all_signal_plateau_y))
+                        data_range = y_max_data - y_min_data
+                        if data_range <= 0:
+                            data_range = 0.001
+                        H = data_range / 0.9
+                        y_top = y_max_data + 0.05 * H
+                        y_bottom = y_top - H
+                        self._set_qcp_range(self.pulse_plot.left(), y_bottom, y_top)
+                else:
+                    self.rescale_to_visible(
+                        rescale_x=True,
+                        rescale_y=bool(self._get(self.chk_rescale_pulse, 'isChecked')),
+                        plot_key='pulse', replot=False
+                    )
+
+                self._update_plot_adaptive_sampling(self.pulse_plot, self._pulse_plot_series)
+                self.pulse_plot.replot()
+            finally:
+                if pulse_cont is not None:
+                    pulse_cont.setUpdatesEnabled(True)
             
             # --- Update RSD Stats Table ---
             self.pulse_table.setRowCount(0)
