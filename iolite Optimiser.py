@@ -2660,27 +2660,33 @@ class WrappingLegendBar(QWidget):
         for item in self._items:
             item.set_theme(fg_hex)
 
-    def _clear_rows(self):
-        for w in self._items:
-            w.hide()
-            w.setParent(None)
-            w.deleteLater()
+    def _detach_rows(self):
         while _qt_get(self._outer, "count") > 0:
             it = self._outer.takeAt(0)
             sub = _qt_get(it, "layout") if hasattr(it, "layout") else None
             if sub:
                 while _qt_get(sub, "count") > 0:
-                    sub.takeAt(0)
+                    sub_it = sub.takeAt(0)
+                    w = _qt_get(sub_it, "widget") if hasattr(sub_it, "widget") else None
+                    if w is not None:
+                        sub.removeWidget(w)
+                try:
+                    sub.deleteLater()
+                except Exception:
+                    pass
+
+    def _clear_rows(self):
+        old_items = list(self._items)
+        self._items = []
+        self._detach_rows()
+        for w in old_items:
+            w.hide()
+            w.deleteLater()
 
     def _relayout(self):
         self.setUpdatesEnabled(False)
         try:
-            while _qt_get(self._outer, "count") > 0:
-                it = self._outer.takeAt(0)
-                sub = _qt_get(it, "layout") if hasattr(it, "layout") else None
-                if sub:
-                    while _qt_get(sub, "count") > 0:
-                        sub.takeAt(0)
+            self._detach_rows()
             if not self._items:
                 return
             max_w = max(300, (_qt_get(self, "width") or 600) - 24)
@@ -8275,7 +8281,9 @@ class ioliteOptimiser(QWidget):
                     if len(t_zeroed) > 0:
                         t_max = float(np.nanmax(t_zeroed))
                         for sb in [self.spin_bg_start, self.spin_bg_end, self.spin_sig_start, self.spin_sig_end]:
+                            self._block_signals(sb, True)
                             sb.setRange(0, t_max)
+                            self._block_signals(sb, False)
 
                     plot_df = target_df.copy()
                     if normalise:
