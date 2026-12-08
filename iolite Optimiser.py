@@ -10213,8 +10213,14 @@ class ioliteOptimiser(QWidget):
             if not self.pulse_results:
                  IoLog.warning("iolite Optimiser: Simulation returned NO results")
             
-            # 3. Plot
-            self.update_pulse_plot()
+            # 3. Plot (preserve X/Y zoom when tweaking parameters under unchanged bg/sig duration)
+            prev_sim = getattr(self, '_last_simulated_params', None)
+            keep_zoom = (
+                prev_sim is not None
+                and prev_sim.get('bg_s') == bg_s
+                and prev_sim.get('sig_s') == sig_s
+            )
+            self.update_pulse_plot(preserve_zoom=keep_zoom)
             
             # Store parameters of successful run
             is_override_run = False
@@ -10461,8 +10467,25 @@ class ioliteOptimiser(QWidget):
                 if preserve_zoom and old_xlim is not None and old_ylim is not None:
                     self._range_guard.add('pulse')
                     try:
-                        self._set_qcp_range(self.pulse_plot.bottom(), old_xlim[0], old_xlim[1])
-                        self._set_qcp_range(self.pulse_plot.left(), old_ylim[0], old_ylim[1])
+                        lo_x, hi_x = old_xlim[0], old_xlim[1]
+                        bounds = getattr(self, '_pulse_ripple_xbounds', None)
+                        if bounds is not None and bounds[1] > bounds[0]:
+                            b_lo, b_hi = bounds
+                            w = hi_x - lo_x
+                            if w >= (b_hi - b_lo):
+                                lo_x, hi_x = b_lo, b_hi
+                            elif lo_x < b_lo:
+                                lo_x, hi_x = b_lo, b_lo + w
+                            elif hi_x > b_hi:
+                                hi_x, lo_x = b_hi, b_hi - w
+                        self._set_qcp_range(self.pulse_plot.bottom(), lo_x, hi_x)
+                        if self._get_y_scale_mode('pulse') == "Manual":
+                            self._set_qcp_range(self.pulse_plot.left(), old_ylim[0], old_ylim[1])
+                        elif is_ripple:
+                            span = max(theo_hi - theo_lo, 0.01)
+                            self._set_qcp_range(self.pulse_plot.left(), theo_lo - 0.12 * span, theo_hi + 0.12 * span)
+                        else:
+                            self.rescale_to_visible(rescale_x=False, rescale_y=True, plot_key='pulse', replot=False)
                     finally:
                         self._range_guard.discard('pulse')
                 elif is_ripple:
