@@ -79,6 +79,10 @@ from iolite.QtGui import (QAction, QSizePolicy, QWidget, QLabel, QDoubleSpinBox,
                           QFileDialog, QDesktopServices, QPen, QBrush, QPainter, QPolygon)
 from iolite.QtCore import Qt, QTimer, QUrl, QPoint
 try:
+    from iolite.QtCore import QEvent
+except ImportError:
+    QEvent = None
+try:
     from iolite.QtCore import QMargins
 except ImportError:
     try:
@@ -3708,6 +3712,11 @@ class ioliteOptimiser(QWidget):
         self.spr_comp_plot.setInteraction("iRangeDrag", False)
         self.spr_comp_plot.setInteraction("iRangeZoom", False)
 
+        try:
+            self.spr_plot.installEventFilter(self)
+            self.spr_comp_plot.installEventFilter(self)
+        except Exception:
+            pass
         self.spr_plot.mousePress.connect(self._on_spr_mouse_press)
         self.spr_plot.mouseMove.connect(self._on_spr_mouse_move)
         self.spr_plot.mouseRelease.connect(self._on_spr_mouse_release)
@@ -5535,6 +5544,10 @@ class ioliteOptimiser(QWidget):
             show_y_grid=True,
             allow_y_pan_zoom=self.persistent_settings.get('opt_y_zoom', False)
         )
+        try:
+            self.opt_plot.installEventFilter(self)
+        except Exception:
+            pass
         self.opt_plot.mousePress.connect(self._on_opt_mouse_press)
         self.opt_plot.mouseMove.connect(self._on_opt_mouse_move)
         self.opt_plot.mouseRelease.connect(self._on_opt_mouse_release)
@@ -8024,8 +8037,49 @@ class ioliteOptimiser(QWidget):
                 self._opt_axis_limits = (xr, yr)
             self.on_region_edited()
 
+    def _reset_plot_zoom(self, plot_key):
+        if plot_key == 'spr':
+            plot = getattr(self, 'spr_plot', None)
+            chk_y_zoom = getattr(self, 'chk_y_zoom_spr', None)
+            self._spr_press_pix = None
+        elif plot_key == 'pulse':
+            plot = getattr(self, 'pulse_plot', None)
+            chk_y_zoom = getattr(self, 'chk_y_zoom_pulse', None)
+        else:
+            plot = getattr(self, 'opt_plot', None)
+            chk_y_zoom = getattr(self, 'chk_y_zoom', None)
+            self._opt_axis_limits = None
+
+        if chk_y_zoom is not None and self._get(chk_y_zoom, 'isChecked'):
+            self._block_signals(chk_y_zoom, True)
+            chk_y_zoom.setChecked(False)
+            self._block_signals(chk_y_zoom, False)
+            self._apply_qcp_pan_zoom_axes(plot, False)
+            self.save_persistent_settings()
+        else:
+            self._apply_qcp_pan_zoom_axes(plot, False)
+
+        self._set_y_scale_mode(plot_key, "Fit Traces", block_signals=True)
+        if plot_key == 'pulse':
+            self.update_pulse_plot(preserve_zoom=False)
+        else:
+            self.rescale_to_visible(rescale_x=True, rescale_y=True, plot_key=plot_key)
+
+    def eventFilter(self, obj, ev):
+        dbl_type = getattr(QEvent, 'MouseButtonDblClick', None) if QEvent is not None else None
+        if dbl_type is not None and _qt_get(ev, 'type') == dbl_type:
+            locked = getattr(self, 'spr_comp_plot', None)
+            if locked is not None and obj == locked:
+                return True
+            for pk, attr in (('opt', 'opt_plot'), ('spr', 'spr_plot'), ('pulse', 'pulse_plot')):
+                target = getattr(self, attr, None)
+                if target is not None and obj == target:
+                    self._reset_plot_zoom(pk)
+                    return True
+        return QWidget.eventFilter(self, obj, ev)
+
     def _on_opt_mouse_dblclick(self, ev):
-        self.rescale_to_visible(rescale_x=True, rescale_y=True, plot_key='opt')
+        self._reset_plot_zoom('opt')
 
     def _update_spr_ext_dash(self):
         el_left = getattr(self, '_spr_ext_left_graph', None)
@@ -8237,11 +8291,10 @@ class ioliteOptimiser(QWidget):
                         self.run_spr_analysis(rescale=False)
 
     def _on_spr_mouse_dblclick(self, ev):
-        self._spr_press_pix = None
-        self.rescale_to_visible(rescale_x=True, rescale_y=True, plot_key='spr')
+        self._reset_plot_zoom('spr')
 
     def _on_pulse_mouse_dblclick(self, ev):
-        self.update_pulse_plot(preserve_zoom=False)
+        self._reset_plot_zoom('pulse')
 
     def update_plot(self, df=None, preserve_zoom=False, preserve_x_only=False):
         try:
@@ -9796,6 +9849,10 @@ class ioliteOptimiser(QWidget):
             show_y_grid=True,
             allow_y_pan_zoom=bool(self._get(self.chk_y_zoom_pulse, 'isChecked'))
         )
+        try:
+            self.pulse_plot.installEventFilter(self)
+        except Exception:
+            pass
         self.pulse_plot.mouseDoubleClick.connect(self._on_pulse_mouse_dblclick)
         try:
             self.pulse_plot.mousePress.connect(lambda ev: self._configure_plot_axes_for_event('pulse', ev, mode='drag'))
