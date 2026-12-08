@@ -7629,7 +7629,11 @@ class ioliteOptimiser(QWidget):
         finally:
             self._range_guard.discard(plot_key)
 
-    def _on_plot_mouse_wheel(self, plot_key, ev):
+    def _configure_plot_axes_for_event(self, plot_key, ev, mode='zoom'):
+        if ev is None:
+            return
+        if mode == 'drag' and _qt_get(ev, 'button') != Qt.LeftButton:
+            return
         if plot_key == 'spr':
             plot = getattr(self, 'spr_plot', None)
             chk_y_zoom = getattr(self, 'chk_y_zoom_spr', None)
@@ -7640,7 +7644,7 @@ class ioliteOptimiser(QWidget):
             plot = getattr(self, 'opt_plot', None)
             chk_y_zoom = getattr(self, 'chk_y_zoom', None)
 
-        if plot is None or ev is None:
+        if plot is None:
             return
 
         px, py = self._ev_xy(ev)
@@ -7670,18 +7674,26 @@ class ioliteOptimiser(QWidget):
                     y_margin = 0.05 * y_span
                     over_y_axis = (yr[0] - y_margin <= y_coord <= yr[1] + y_margin)
 
+        if over_y_axis:
+            target_axes = [ly]
+            if self._get_y_scale_mode(plot_key) != "Manual":
+                self._set_y_scale_mode(plot_key, "Manual", block_signals=True)
+        elif x_coord <= xr[0]:
+            target_axes = []
+        else:
+            allow_y = bool(self._get(chk_y_zoom, 'isChecked'))
+            target_axes = [bx, ly] if allow_y else [bx]
+
         try:
-            if over_y_axis:
-                ar.setRangeZoomAxes([ly])
-                if self._get_y_scale_mode(plot_key) != "Manual":
-                    self._set_y_scale_mode(plot_key, "Manual", block_signals=True)
-            elif x_coord <= xr[0]:
-                ar.setRangeZoomAxes([])
+            if mode == 'drag':
+                ar.setRangeDragAxes(target_axes)
             else:
-                allow_y = bool(self._get(chk_y_zoom, 'isChecked'))
-                ar.setRangeZoomAxes([bx, ly] if allow_y else [bx])
+                ar.setRangeZoomAxes(target_axes)
         except Exception:
             pass
+
+    def _on_plot_mouse_wheel(self, plot_key, ev):
+        self._configure_plot_axes_for_event(plot_key, ev, mode='zoom')
 
     def _adjust_spr_comp_limits(self):
         comp_plot = getattr(self, 'spr_comp_plot', None)
@@ -7970,6 +7982,8 @@ class ioliteOptimiser(QWidget):
                 self._block_signals(self.chk_auto, True)
                 self.chk_auto.setChecked(False)
                 self._block_signals(self.chk_auto, False)
+        else:
+            self._configure_plot_axes_for_event('opt', ev, mode='drag')
 
     def _on_opt_mouse_move(self, ev):
         px, py = self._ev_xy(ev)
@@ -8149,6 +8163,8 @@ class ioliteOptimiser(QWidget):
                         self.spin_spr_bg_end.setEnabled(True)
                     except Exception:
                         pass
+        else:
+            self._configure_plot_axes_for_event('spr', ev, mode='drag')
 
     def _on_spr_mouse_move(self, ev):
         px, py = self._ev_xy(ev)
@@ -9781,6 +9797,10 @@ class ioliteOptimiser(QWidget):
             allow_y_pan_zoom=bool(self._get(self.chk_y_zoom_pulse, 'isChecked'))
         )
         self.pulse_plot.mouseDoubleClick.connect(self._on_pulse_mouse_dblclick)
+        try:
+            self.pulse_plot.mousePress.connect(lambda ev: self._configure_plot_axes_for_event('pulse', ev, mode='drag'))
+        except Exception:
+            pass
         try:
             self.pulse_plot.mouseWheel.connect(lambda ev: self._on_plot_mouse_wheel('pulse', ev))
         except Exception:
